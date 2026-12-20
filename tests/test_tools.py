@@ -86,3 +86,8 @@ def test_contract_listing():
 def test_guide_states_single_threaded_solver():
     from femm_mcp_server.guide import GUIDE
     assert any("single-threaded" in line for line in GUIDE["read_first"])
+
+
+def test_guide_states_no_external_mesh():
+    from femm_mcp_server.guide import GUIDE
+    assert any("no external mesh import" in line for line in GUIDE["read_first"])
