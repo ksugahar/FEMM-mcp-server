@@ -15,8 +15,9 @@ GUIDE = {
         "Before comparing numbers across FEMM builds, look up femm5_changes for the quantity involved: "
         "releases deliberately move some results.",
         "The FEMM 5 solvers (fkn, belasolv, hsolv, csolv) are single-threaded: one solve uses one core, "
-        "so give a run no more than two cores. To use more cores, solve separate models in parallel "
-        "(for example one sweep point per femm_run_case); each run owns its own engine, so runs do not collide.",
+        "so extra cores do not speed up a single run. Use them by solving separate models in parallel, one run "
+        "per core: on a 4-core allocation, run 4 femm_run_case calls at once (for example 4 sweep points). "
+        "Each run owns its own engine on its own port, so parallel runs do not collide.",
         "FEMM 5 has no external mesh import: it always meshes the drawn geometry with its built-in mesher, "
         "and its elements are first-order triangles only (no quadrilaterals). Control the mesh through "
         "block mesh sizes, segment and arc settings, MinAngle and smartmesh, not by supplying a mesh.",
