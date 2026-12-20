@@ -1,0 +1,83 @@
+import asyncio
+import copy
+
+from femm_mcp_server import benchmarks, cases, femm5, tools
+from femm_mcp_server.runtime import mcp
+
+SEVEN = {"femm_detect", "femm_inspect", "femm_check_case", "femm_build_case",
+         "femm_run_case", "femm_read_results", "femm_check_contract"}
+
+
+def test_exactly_seven_tools():
+    names = {t.name for t in asyncio.run(mcp.list_tools())}
+    assert names == SEVEN
+
+
+def test_inspect_every_kind():
+    kinds = ["guide", "topics", "pitfalls", "pyfemm", "femm5_changes", "case_schema", "benchmarks"]
+    out = tools.femm_inspect([{"kind": k} for k in kinds] + [{"kind": "topic", "name": "magnetics"},
+                                                             {"kind": "femm5_changes", "section": "mesher"}])
+    assert all(a["ok"] for a in out["answers"])
+    bad = tools.femm_inspect([{"kind": "nope"}])["answers"][0]
+    assert bad["ok"] is False and bad["error_id"] == "bad_query"
+
+
+def test_benchmark_cases_are_valid_and_scripts_compile():
+    for name, make in benchmarks.BENCHMARKS.items():
+        case = make()[0]
+        assert cases.check_case(case)["ok"], name
+        compile(femm5.worker_prelude() + cases.write_script(case, "out"), name, "exec")
+
+
+def _wire():
+    return copy.deepcopy(benchmarks.BENCHMARKS["wire_field"]()[0])
+
+
+def test_undefined_names_are_errors():
+    c = _wire()
+    c["regions"][0]["material"] = "Iron"
+    c["geometry"][1]["boundary"] = "Nope"
+    errs = " ".join(cases.check_case(c)["errors"])
+    assert "Iron" in errs and "Nope" in errs
+
+
+def test_periodic_must_be_on_two_sides():
+    c = _wire()
+    c["boundaries"].append({"name": "P", "kind": "periodic"})
+    c["geometry"].append({"shape": "rect", "corners": [[-400, -400], [400, 400]], "boundary": "P"})
+    assert any("exactly 2" in e for e in cases.check_case(c)["errors"])
+
+
+def test_points_femm_would_merge_are_errors():
+    c = _wire()
+    c["geometry"].append({"shape": "polygon", "points": [[10, 10], [10.0001, 10], [10, 20]]})
+    assert any("merges points" in e for e in cases.check_case(c)["errors"])
+
+
+def test_skin_depth_warning():
+    c = copy.deepcopy(benchmarks.BENCHMARKS["skin_effect"]()[0])
+    c["regions"][0]["mesh_size"] = 0
+    assert any("skin depth" in w for w in cases.check_case(c)["warnings"])
+
+
+def test_run_needs_confirmation(tmp_path):
+    out = tools.femm_build_case(_wire() | {"name": "w"}, str(tmp_path))
+    assert out["ok"] and (tmp_path / "w.py").is_file()
+    assert tools.femm_run_case(out["script"])["error_id"] == "confirmation_required"
+
+
+def test_invalid_case_is_not_built(tmp_path):
+    c = _wire()
+    c["regions"] = []
+    assert tools.femm_build_case(c, str(tmp_path))["error_id"] == "case_invalid"
+
+
+def test_build_notes_by_version():
+    assert femm5.build_notes("FEMM 5.0.20261206") == []
+    assert {n["id"] for n in femm5.build_notes("FEMM 5.0.20261101")} >= {"createmesh_returns_none", "edge_lamination_fill_factor"}
+    assert femm5.build_notes("FEMM 4.2") == []
+
+
+def test_contract_listing():
+    assert {g["gate"] for g in tools.femm_check_contract()["gates"]} == set(benchmarks.BENCHMARKS)
+    assert tools.femm_check_contract("nope")["error_id"] == "unknown_gate"

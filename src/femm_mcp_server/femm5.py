@@ -1,0 +1,299 @@
+"""FEMM 5 (femm-qt) discovery, version policy, owned sessions and the isolated worker.
+
+FEMM 5 ships a single-file Python binding ``<install>/pyfemm/femm.py`` (pyfemm-qt)
+that talks TCP to ``femm_headless``. One headless engine serves one client per
+port, and ``FemmSession`` silently attaches to whatever already listens on a
+port, so this module always launches its own engine on a fresh port and
+refuses a session that did not launch its own process.
+"""
+from __future__ import annotations
+
+import csv
+import importlib.util
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+PYFEMM_QT = "pyfemm-qt"
+DEFAULT_INSTALL = Path(r"C:\femm-qt") if os.name == "nt" else Path("/usr/local")
+DEFAULT_PORT = 48015
+RELEASES_API = "https://api.github.com/repos/dcm3c/femm-qt/releases/latest"
+_VERSION_RE = re.compile(r"^FEMM 5\.0\.(\d{8})(?:-\d+)?$")
+_IMAGES = {"femm_gui.exe", "femm_headless.exe", "femm_headlessw.exe"}
+RESULT_MARK = "@@FEMM_MCP_JSON@@"
+
+MINIMUM_RECOMMENDED_BUILD = "20261112"
+BUILD_NOTES = (
+    {"id": "edge_lamination_fill_factor", "fixed_in": "20261112",
+     "scope": "magnetics, nonlinear material laminated on edge with fill factor < 1",
+     "effect": "before 5.0.20261112 such a block saturated at the full Bsat of the iron"},
+    {"id": "createmesh_returns_none", "broken_in": "20261101",
+     "scope": "mi/ei/hi/ci_createmesh",
+     "effect": "5.0.20261101 returned None instead of the node count"},
+    {"id": "corner_pairing_and_sliding_band", "fixed_in": "20261101",
+     "scope": "periodic/antiperiodic pairs meeting at corners, sliding bands written by other programs, heat radiation boundaries",
+     "effect": "before 5.0.20261101 these could give silently wrong answers"},
+    {"id": "ac_nonlinear_effective_bh", "fixed_in": "20261021",
+     "scope": "time-harmonic magnetics with nonlinear materials",
+     "effect": "the effective B-H curve changed in 5.0.20261013/20261021"},
+)
+
+
+class FemmError(RuntimeError):
+    """Error with a stable id for tool responses."""
+
+    def __init__(self, error_id: str, message: str):
+        super().__init__(message)
+        self.error_id = error_id
+
+
+def fail(error_id: str, message: str, **extra: Any) -> dict:
+    return {"ok": False, "error_id": error_id, "error": message, **extra}
+
+
+def live_allowed() -> bool:
+    return os.environ.get("FEMM_MCP_ALLOW_LIVE", "1").strip() != "0"
+
+
+def build_date(version: Any) -> str | None:
+    m = _VERSION_RE.match(str(version or "").strip())
+    return m.group(1) if m else None
+
+
+def build_notes(version: Any) -> list[dict]:
+    date = build_date(version)
+    if not date:
+        return []
+    out = []
+    for note in BUILD_NOTES:
+        if "fixed_in" in note and date < note["fixed_in"]:
+            out.append(note)
+        if note.get("broken_in") == date:
+            out.append(note)
+    return out
+
+
+def _product_version(exe: Path) -> str | None:
+    """ProductVersion string resource (the fixed fields cannot hold YYYYMMDD)."""
+    if os.name != "nt" or not exe.is_file():
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        ver = ctypes.WinDLL("version", use_last_error=True)
+        size = ver.GetFileVersionInfoSizeW(str(exe), None)
+        if not size:
+            return None
+        buf = ctypes.create_string_buffer(size)
+        if not ver.GetFileVersionInfoW(str(exe), 0, size, buf):
+            return None
+        ptr, length = ctypes.c_void_p(), wintypes.UINT()
+        if not ver.VerQueryValueW(buf, "\\VarFileInfo\\Translation", ctypes.byref(ptr), ctypes.byref(length)):
+            return None
+        pairs = ctypes.cast(ptr, ctypes.POINTER(wintypes.WORD * (length.value // 2))).contents
+        for i in range(0, len(pairs) - 1, 2):
+            key = f"\\StringFileInfo\\{pairs[i]:04x}{pairs[i + 1]:04x}\\ProductVersion"
+            if ver.VerQueryValueW(buf, key, ctypes.byref(ptr), ctypes.byref(length)) and length.value:
+                text = ctypes.wstring_at(ptr, length.value).rstrip("\x00").strip()
+                if text:
+                    return text
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+def discover(femm_home: str = "") -> dict:
+    """Locate FEMM 5 passively; never launches it."""
+    candidates = [Path(p) for p in (femm_home, os.environ.get("FEMM_DIR", "")) if p.strip()]
+    candidates.append(DEFAULT_INSTALL / "bin")
+    for base in candidates:
+        bin_dir = base / "bin" if (base / "bin").is_dir() else base
+        exe = ".exe" if os.name == "nt" else ""
+        headless = bin_dir / (("femm_headlessw" if os.name == "nt" else "femm_headless") + exe)
+        gui = bin_dir / ("femm_gui" + exe)
+        if not (headless.exists() or gui.exists()):
+            continue
+        binding = bin_dir.parent / "pyfemm" / "femm.py"
+        raw = _product_version(gui) or _product_version(headless)
+        version = f"FEMM {raw}" if raw else None
+        return {
+            "installed": True,
+            "version": version,
+            "version_supported": build_date(version) is not None,
+            "bin_dir": str(bin_dir),
+            "headless_exe": str(headless) if headless.exists() else None,
+            "pyfemm_qt": str(binding) if binding.is_file() else None,
+            "pyfemm_qt_version": _binding_version(binding),
+            "examples": str(bin_dir.parent / "examples") if (bin_dir.parent / "examples").is_dir() else None,
+        }
+    return {"installed": False}
+
+
+def _binding_version(binding: Path) -> str | None:
+    try:
+        m = re.search(r'(?m)^version\s*=\s*"([^"]+)"', binding.with_name("pyproject.toml").read_text(encoding="utf-8"))
+    except OSError:
+        return None
+    return f"{PYFEMM_QT} {m.group(1)}" if m else None
+
+
+def latest_release(timeout: float = 15.0) -> dict:
+    import urllib.request
+
+    req = urllib.request.Request(RELEASES_API, headers={"User-Agent": "femm-mcp-server", "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 (fixed https URL)
+        data = json.loads(resp.read().decode("utf-8"))
+    return {"tag": data.get("tag_name"), "published_at": data.get("published_at"), "url": data.get("html_url")}
+
+
+def _ready(info: dict) -> bool:
+    return bool(info.get("installed") and info.get("pyfemm_qt") and info.get("headless_exe"))
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _port_in_use(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.2)
+        return s.connect_ex(("127.0.0.1", port)) == 0
+
+
+def load_binding(path: str):
+    loaded = sys.modules.get("femm5_binding")
+    if loaded is not None and getattr(loaded, "__file__", None) == path:
+        return loaded
+    spec = importlib.util.spec_from_file_location("femm5_binding", path)
+    if spec is None or spec.loader is None:
+        raise FemmError("binding_load_failed", f"cannot load pyfemm-qt from {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["femm5_binding"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+class Session:
+    """Owned headless FEMM 5; the pyfemm API is available as attributes."""
+
+    def __init__(self, femm_home: str = ""):
+        info = discover(femm_home)
+        if not _ready(info):
+            raise FemmError("femm_not_installed", "FEMM 5 with femm_headless and pyfemm-qt was not found")
+        os.environ["FEMM_DIR"] = info["bin_dir"]
+        module = load_binding(info["pyfemm_qt"])
+        port = _free_port()
+        if _port_in_use(port):
+            raise FemmError("port_busy", f"port {port} already has a listener")
+        self._s = module.FemmSession(port=port, headless=True, launch=True)
+        if getattr(self._s, "_proc", None) is None:
+            self._s.close()
+            raise FemmError("not_owned", f"attached to a pre-existing FEMM on port {port}")
+        self.port, self.version, self.binding_version = port, info.get("version"), info.get("pyfemm_qt_version")
+
+    def __getattr__(self, name):
+        return getattr(self._s, name)
+
+    def close(self) -> None:
+        proc = getattr(self._s, "_proc", None)
+        self._s.close()
+        if proc is not None:
+            try:
+                proc.wait(timeout=10)
+            except Exception:  # noqa: BLE001
+                proc.kill()
+
+
+@contextmanager
+def session(femm_home: str = ""):
+    if not live_allowed():
+        raise FemmError("live_disabled", "live FEMM runs are switched off (FEMM_MCP_ALLOW_LIVE=0)")
+    s = Session(femm_home)
+    try:
+        yield s
+    finally:
+        try:
+            s.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _femm_pids() -> set[int]:
+    if os.name != "nt":
+        return set()
+    try:
+        out = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True, timeout=20).stdout
+    except Exception:  # noqa: BLE001
+        return set()
+    pids = set()
+    for row in csv.reader((out or "").splitlines()):
+        if len(row) >= 2 and row[0].strip().lower() in _IMAGES:
+            try:
+                pids.add(int(row[1].replace(",", "")))
+            except ValueError:
+                pass
+    return pids
+
+
+def run_worker(code: str, timeout: float, cwd: str | None = None) -> dict:
+    """Run ``code`` in a child Python with a hard timeout.
+
+    The child prints ``RESULT_MARK + json`` as its result. FEMM processes that
+    did not exist before the run are removed afterwards; others are untouched.
+    """
+    if not live_allowed():
+        return fail("live_disabled", "live FEMM runs are switched off (FEMM_MCP_ALLOW_LIVE=0)")
+    before = _femm_pids()
+    src = str(Path(__file__).resolve().parents[1])
+    env = dict(os.environ, PYTHONPATH=src + os.pathsep + os.environ.get("PYTHONPATH", ""), PYTHONIOENCODING="utf-8")
+    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as fh:
+        fh.write(code)
+        script = fh.name
+    flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+    timed_out = False
+    try:
+        proc = subprocess.Popen([sys.executable, "-B", script], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, encoding="utf-8", errors="replace", cwd=cwd, env=env, creationflags=flags)
+        try:
+            out, err = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            proc.kill()
+            out, err = proc.communicate()
+    finally:
+        os.unlink(script)
+    leftover = sorted(_femm_pids() - before)
+    for pid in leftover:
+        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, timeout=20)
+    if timed_out:
+        return fail("timeout", f"worker exceeded {timeout:g} s", removed_femm_pids=leftover)
+    if RESULT_MARK not in (out or ""):
+        return fail("worker_failed", "worker returned no result", exit_code=proc.returncode,
+                    stdout_tail=(out or "")[-800:], stderr_tail=(err or "")[-800:], removed_femm_pids=leftover)
+    result = json.loads(out.rsplit(RESULT_MARK, 1)[1].strip().splitlines()[0])
+    if isinstance(result, dict):
+        result.setdefault("removed_femm_pids", leftover)
+        if err and err.strip():
+            result.setdefault("stderr_tail", err[-800:])
+    return result
+
+
+def worker_prelude(femm_home: str = "") -> str:
+    """Code a worker script starts with: opens an owned session as ``femm``."""
+    return (
+        "import json, math, sys, traceback\n"
+        "from femm_mcp_server import femm5 as _f5\n"
+        "def _emit(obj):\n"
+        f"    sys.stdout.write('\\n{RESULT_MARK}' + json.dumps(obj, default=str) + '\\n')\n"
+        f"_session_cm = _f5.session({femm_home!r})\n"
+    )

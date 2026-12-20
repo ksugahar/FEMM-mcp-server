@@ -1,0 +1,286 @@
+{
+ "title": "FEMM 4.2 -> FEMM 5 (femm-qt) changes, read from both sources",
+ "femm5_source": "github.com/dcm3c/femm-qt @ 31ee4bf (release 5.0.20261112)",
+ "classes": [
+  "RESULT",
+  "API",
+  "NEW",
+  "SAME",
+  "STRICTER"
+ ],
+ "use": "Before comparing a FEMM 5 number with a 4.2-era number, a paper or an old evidence file, check this list for the quantity and model features involved. Mesh-level scatter (tangle mesher) is the floor for every comparison.",
+ "sections": {
+  "magnetics": [
+   {
+    "id": "ac_effective_bh",
+    "class": "RESULT",
+    "change": "AC nonlinear effective B-H now uses the exact fundamental. The 4.2 formula overstated B by up to ~2% near the knee (M-19 at 1 T: 2.3%)."
+   },
+   {
+    "id": "edge_lamination_nonlinear",
+    "class": "RESULT",
+    "change": "On-edge laminations (LamType 1/2) with fill < 1: 4.2 divided the wrong flux component, so the stack saturated at Bs instead of fill*Bs (28% at fill 0.78) and dropped the insulation's parallel path. FEMM 5 GetLamProps fixes both, planar and axisymmetric; post-processor uses the same law. Fixed in 5.0.20261112."
+   },
+   {
+    "id": "edge_lamination_linear_energy",
+    "class": "RESULT",
+    "change": "4.2 DoEnergy used b1 where b2 belongs for linear on-edge laminations. Block integrals 2 and 17 and point energy change; the field does not. Not in any release note."
+   },
+   {
+    "id": "age_quintic",
+    "class": "RESULT",
+    "change": "Air-gap element interpolation is C2 quintic by default in solver and post-processor. Values move ~0.05%; torque and flux-linkage ripple kinks shrink 1.7-3.5x. Gap-integral formulas are unchanged."
+   },
+   {
+    "id": "incremental_lorentz_jp",
+    "class": "RESULT",
+    "change": "Incremental Lorentz force/torque (block integrals 28-30): 4.2 read Jp from the wrong element field and dropped the Jp x b~ half. FEMM 5 reads the right field."
+   },
+   {
+    "id": "axisymmetric_energy_quadrature",
+    "class": "RESULT",
+    "change": "Axisymmetric energy, coenergy and z stress-tensor force (block integrals 2, 17, 19, 21, 26) integrate the 1/r variation of B_r exactly (AxiFluxFit); 4.2 used a centroid weight."
+   },
+   {
+    "id": "incremental_point_values_suspect",
+    "class": "RESULT",
+    "change": "Suspected regression: for incremental/frozen-permeability solutions FEMM 5 point values do not use the incremental permeability, so mo_getpointvalues mu and H (at AC also E, Ph and loss type 3) may be wrong. Not covered by FEMM 5's own tests."
+   },
+   {
+    "id": "dc_linear_solver",
+    "class": "RESULT",
+    "change": "SSOR-PCG (omega 1.5) replaced by incomplete LDL^T (droptol 1e-3, <=32 fill/col) with diagonal-shift breakdown recovery. Same stop form, Precision default 1e-8. Non-finite residual now fails; runs are bit-reproducible on one build."
+   },
+   {
+    "id": "ac_linear_solver",
+    "class": "RESULT",
+    "change": "AC BiCG stops on the preconditioned residual |M^-1 R|/|M^-1 b| instead of |R|/|b|; no stall counter."
+   },
+   {
+    "id": "nonlinear_inexact_inner",
+    "class": "RESULT",
+    "change": "Early nonlinear passes are solved loosely (max(Precision, min(1e-4, 1e-4*res))); the last pass runs at full Precision. Relaxation law and 100*Precision outer test unchanged."
+   },
+   {
+    "id": "magdir_expression",
+    "class": "STRICTER",
+    "change": "Magnetisation-direction formulas are parsed as plain expressions (x, y, r, z, theta in degrees, R; trig in radians). Lua statements are rejected; error exits with code 7."
+   },
+   {
+    "id": "ff_lamination_fill",
+    "class": "API",
+    "change": "mo_getpointvalues 14th value ff and mo_getfill return the lamination fill in laminated iron (4.2 returned -1)."
+   },
+   {
+    "id": "gapintegral_tuple",
+    "class": "API",
+    "change": "mo_gapintegral returns a 1- or 2-tuple; an unknown gap name returns (0.0,) instead of an error. Check the gap name yourself."
+   },
+   {
+    "id": "edge_lamination_ac_refused",
+    "class": "SAME",
+    "change": "On-edge laminations in AC problems are still refused."
+   },
+   {
+    "id": "unchanged_magnetics",
+    "class": "SAME",
+    "change": "Periodic/antiperiodic assembly, mixed BC, prescribed A in length units, mi_makeABC (native port of init.lua), block integral numbering 0-30 and stress-tensor mask {18-23,25-27}, loss type 3 formula, line integrals 0-5, 14-value point order, mo_getcircuitproperties (I,V,Phi), mo_gapintegral 0-6, mo_getgapa/b/harmonics."
+   }
+  ],
+  "electrostatics_heat_current": [
+   {
+    "id": "physics_unchanged",
+    "class": "SAME",
+    "change": "Assembly, boundary conditions, conductors, k(T) loop and transient term are unchanged apart from cosmetics."
+   },
+   {
+    "id": "co_blockintegral_power",
+    "class": "RESULT",
+    "change": "co_blockintegral type 1 (reactive power): 4.2 complex unconjugated pi f eps E^2 -> FEMM 5 real signed Im(J.E*)/2. Type 2 (apparent power): 4.2 complex sum J.E/2 (about P+jQ) -> FEMM 5 real |P+jQ|. Types 0 and 3 unchanged. FEMM 5 returns real numbers except types 8, 9, 11 at AC."
+   },
+   {
+    "id": "elec_heat_preconditioner",
+    "class": "RESULT",
+    "change": "Electrostatics and heat use the new preconditioner with the same stop form; current flow stops on a true-norm test (4.2: 0.01*Precision on a different measure). The 4.2 singular-flag refusal is gone, so some models 4.2 refused now solve."
+   },
+   {
+    "id": "eps0",
+    "class": "RESULT",
+    "change": "eps0 8.85418781762e-12 -> 8.8541878188e-12 (1.3e-10 relative)."
+   },
+   {
+    "id": "heat_boundary_type_bug",
+    "class": "RESULT",
+    "change": "FEMM 5 builds before 5.0.20261101 read heat radiation boundaries as periodic and periodic as antiperiodic and never paired antiperiodic. 4.2 was right. Convection, flux and fixed-temperature boundaries were never affected."
+   },
+   {
+    "id": "axis_contour_average",
+    "class": "RESULT",
+    "change": "Average V or T along a contour on r=0 now returns a plain average (4.2 returned NaN)."
+   },
+   {
+    "id": "unchanged_post",
+    "class": "SAME",
+    "change": "eo_blockintegral 0-6, ho_blockintegral 0-4, all line integrals, getpointvalues lists (8/7/15 values), conductor properties."
+   },
+   {
+    "id": "prev_solution_from_42",
+    "class": "STRICTER",
+    "change": "A 4.2 .anh used as previous solution in FEMM 5 fails or is silently misordered (node order differs)."
+   }
+  ],
+  "mesher": [
+   {
+    "id": "design",
+    "class": "API",
+    "change": "tangle reads the .fem directly and is a linked library; each solver re-meshes the saved file. No .node/.ele/.pbc files in the normal flow; read the mesh from .ans or the bulk getters."
+   },
+   {
+    "id": "min_angle",
+    "class": "RESULT",
+    "change": "4.2 meshed at MinAngle+3 capped at 33.8 (33 deg by default); FEMM 5 uses MinAngle exactly (30 deg)."
+   },
+   {
+    "id": "smartmesh",
+    "class": "RESULT",
+    "change": "SmartMesh: 4.2 mean segment/500 plus 2 extra nodes near each end; FEMM 5 mean/100 with an area cap at segment endpoints. Expect fewer nodes in FEMM 5 (inf)."
+   },
+   {
+    "id": "segment_max_side",
+    "class": "RESULT",
+    "change": "4.2 pre-split segments into ceil(L/h) pieces; FEMM 5 does not pre-split and caps end-node triangle area; boundary edges can reach about 1.7h (inf)."
+   },
+   {
+    "id": "default_area_off",
+    "class": "RESULT",
+    "change": "With SmartMesh off and no size, 4.2 used the bbox diagonal as area, FEMM 5 diagonal^2: coarser when the diagonal exceeds one model unit."
+   },
+   {
+    "id": "periodic_pairing",
+    "class": "RESULT",
+    "change": "Periodic sides are split together during refinement, so arcs with unequal chord counts are still paired (5.0.20261206: maxseg 2/7 and 1/10 match the equal-maxseg control). A periodic property on other than 2 segments stops the solve with exit code 12 (\"must be on exactly two\"); an unpaired side gives 'Mesher failed (error 4)'."
+   },
+   {
+    "id": "sliding_band_nodes",
+    "class": "RESULT",
+    "change": "Band ring node count comes from the arc maxseg alone and band chords are never split (4.2 used a trial Triangle pass). Possibly fewer band nodes."
+   },
+   {
+    "id": "steiner_cap",
+    "class": "STRICTER",
+    "change": "Silent failure: a Steiner cap of max(10000, 5*estimate) stops refinement and still reports success. Points closer than 1e-6*bbox diagonal are merged and crossing segments split without notice."
+   },
+   {
+    "id": "per_node_size",
+    "class": "NEW",
+    "change": "Per-node mesh size: 5th .fem point column or mi_setnodeprop(prop, group, lfs)."
+   },
+   {
+    "id": "determinism",
+    "class": "SAME",
+    "change": "Same build gives a bit-identical mesh; FMA builds (macOS arm64) differ (16277 vs 16357 nodes). tangle changes between releases."
+   },
+   {
+    "id": "unchanged_mesh_controls",
+    "class": "SAME",
+    "change": "Arc discretization ceil(ArcLength/maxseg) and block area pi d^2/4."
+   }
+  ],
+  "scripting_api": [
+   {
+    "id": "engine_language",
+    "class": "API",
+    "change": "Engine scripts are MicroPython (ulab for numpy/scipy, pybridge for matplotlib/pandas in a separate CPython). Lua 4 only through external femm-lua over TCP. COM/ActiveX, -lua-script, -lua-var, -windowhide and -filelink are gone."
+   },
+   {
+    "id": "command_table",
+    "class": "API",
+    "change": "4.2: 1015 registered names (448 are snake_case aliases) plus 18 init.lua functions. Compact names 585 (4.2) vs 672 (FEMM 5), 566 shared. FEMM 5 keeps only show_console/hide_console/clear_console of the snake_case aliases."
+   },
+   {
+    "id": "removed_commands",
+    "class": "API",
+    "change": "Removed: snake_case aliases, mo_gradient (no replacement), setcompatibilitymode, global makeplot (-> plot), prompt, pause, flput, ml*, lua2matlab, actxprint, show/hidepointprops, ci_/co_refrescview (-> *_refreshview), mi_setbhpointsfromfile (luafemm only)."
+   },
+   {
+    "id": "bulk_getters",
+    "class": "NEW",
+    "change": "19 bulk getters: mo_getallnodes/elements/b/a/gapb(name[,npts=360])/gapa/gapharmonics; eo_getallnodes/elements/d/v; ho_getallnodes/elements/f/t; co_getallnodes/elements/j/v. Nodes 'x y'; elements 'n1 n2 n3 cx cy area grp' (1-based); mo_getalla = element mean of nodal A; gap harmonics 'acc acs brc brs btc bts'. Real at DC, complex at AC; flattened row by row over TCP."
+   },
+   {
+    "id": "behaviour_changes",
+    "class": "API",
+    "change": "*_createmesh returns node count (None only in 5.0.20261021/1101). mo_blockintegral returns a float unless complex at AC, error when nothing selected. Point values outside the mesh -> empty reply. *_makeplot ignores format, no metafile; *_savemetafile no-op; *_savebitmap always PNG. Global smartmesh acts only on the last-registered document and -1 turns it ON. *_saveas lower-cases the extension. Post-processor command with nothing open -> 'No magnetics output in focus'."
+   },
+   {
+    "id": "tcp_protocol",
+    "class": "API",
+    "change": "127.0.0.1, default port 48015, one client (second gets error: and is dropped). One UTF-8 line of Python per request; reply tab-separated, None = empty line, complex 're+I*im', errors 'error:<msg>' (<=1023 bytes). Session variables persist. A request line over ~64 KB is silently dropped and never answered. No server timeout. Client disconnect ends the engine (GUI too); quit() exits without reply. setcurrentdirectory changes the process-wide cwd."
+   },
+   {
+    "id": "headless_cli",
+    "class": "API",
+    "change": "femm_headless[w] --port N, -run FILE (exit 0/1/130/2; binds the port first, so give a free --port before -run), positional FILE (run then serve), -i, --version, --help. Busy port: GUI starts without listening."
+   },
+   {
+    "id": "pyfemm_qt_parser",
+    "class": "API",
+    "change": "pyfemm-qt femm.py rewrites i/I to 1j before eval: strings containing i/I come back corrupted, inf becomes '1jnf', nan/true/false stay strings, tabs inside strings split values; no socket timeout; strings are quoted without escaping and backslashes doubled. openfemm(1) means headless. Unwrapped: *_setfocus, ci/ei/hi_getboundingbox, ci/ei/hi_getprobleminfo, ci/ei/hi_newdocument, eo/ho/co_getconductorprops."
+   },
+   {
+    "id": "reuse_addr",
+    "class": "API",
+    "change": "SO_REUSEADDR on Windows may let two engines bind one port; give each engine its own port and confirm which engine answered (check which process answered)."
+   }
+  ],
+  "file_formats": [
+   {
+    "id": "input_files",
+    "class": "SAME",
+    "change": ".fem [Format]=4.0 and .fee [Format]=1 write the same keys; numbers %.17g. .feh adds [Frequency]=0 and [ACSolver]=0; .fec adds [ACSolver]=0. 4.2 files open unchanged."
+   },
+   {
+    "id": "result_files",
+    "class": "SAME",
+    "change": ".ans/.res/.anh/.anc layout unchanged; numbers use shortest round-trip digits; node order and counts differ because of the mesher."
+   },
+   {
+    "id": "ans_additions",
+    "class": "NEW",
+    "change": ".ans may carry [DeltaT], an Aprev column, [AgeRings] and a quoted gap name."
+   },
+   {
+    "id": "format_ignored",
+    "class": "API",
+    "change": "FEMM 5 ignores [Format]; the 3.0-file Phi_h -> Phi_hx/Phi_hy copy is gone (edge case)."
+   }
+  ],
+  "new_capability": [
+   {
+    "id": "transient_eddy",
+    "change": "Backward-Euler transient eddy currents in solid conductors (planar and axisymmetric), switched on by [DeltaT] in a <base>.tmp sidecar with [PrevSoln]; the previous .ans must have identical geometry. Transient results report Je and Pe."
+   },
+   {
+    "id": "circuit_sidecar",
+    "change": "<base>.tmp sidecar: flux-type circuits ([Circuits], [CircuitMatrix], [CircuitFlux]) and KCL constraints ([Constraints], [ConstraintMatrix], [ConstraintCurrent]) solved with the field (QMR). DC only; circuits planar only. Developmental."
+   },
+   {
+    "id": "bulk_getters",
+    "change": "see scripting_api.bulk_getters"
+   },
+   {
+    "id": "headless_parallel",
+    "change": "femm_headless[w] engines on separate ports run in parallel; 3-9x faster solvers, bit-reproducible on one build."
+   }
+  ],
+  "lab_gate_impact": [
+   {},
+   {},
+   {},
+   {},
+   {},
+   {},
+   {}
+  ]
+ }
+}

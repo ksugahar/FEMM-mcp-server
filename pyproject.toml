@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "femm-mcp-server"
+dynamic = ["version"]
+description = "MCP server for FEMM 5 (femm-qt): detect, inspect, build, check, run, read results and closed-form benchmarks for 2-D magnetics, electrostatics, heat and current flow."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+authors = [{name = "Kengo Sugahara"}]
+keywords = ["mcp", "model-context-protocol", "femm", "finite-element", "electromagnetics", "magnetics"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Physics",
+]
+dependencies = ["mcp>=2.4.0,<3"]
+
+[project.optional-dependencies]
+dev = ["pytest>=7.0"]
+
+[project.scripts]
+femm-mcp-server = "femm_mcp_server.server:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "femm_mcp_server.__version__"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+femm_mcp_server = ["data/*.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
