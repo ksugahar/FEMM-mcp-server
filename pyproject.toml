@@ -23,6 +23,12 @@ classifiers = [
 ]
 dependencies = ["mcp>=2.4.0,<3"]
 
+[project.urls]
+Homepage = "https://github.com/ksugahar/FEMM-mcp-server"
+Repository = "https://github.com/ksugahar/FEMM-mcp-server"
+Issues = "https://github.com/ksugahar/FEMM-mcp-server/issues"
+"FEMM 5" = "https://github.com/dcm3c/femm-qt"
+
 [project.optional-dependencies]
 dev = ["pytest>=7.0"]
 
