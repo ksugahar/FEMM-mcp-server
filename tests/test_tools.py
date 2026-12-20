@@ -81,3 +81,8 @@ def test_build_notes_by_version():
 def test_contract_listing():
     assert {g["gate"] for g in tools.femm_check_contract()["gates"]} == set(benchmarks.BENCHMARKS)
     assert tools.femm_check_contract("nope")["error_id"] == "unknown_gate"
+
+
+def test_guide_states_single_threaded_solver():
+    from femm_mcp_server.guide import GUIDE
+    assert any("single-threaded" in line for line in GUIDE["read_first"])

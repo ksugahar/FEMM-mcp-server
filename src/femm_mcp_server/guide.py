@@ -14,6 +14,9 @@ GUIDE = {
         "timeout, and removes only FEMM processes it created. Never point a script at a port another engine uses.",
         "Before comparing numbers across FEMM builds, look up femm5_changes for the quantity involved: "
         "releases deliberately move some results.",
+        "The FEMM 5 solvers (fkn, belasolv, hsolv, csolv) are single-threaded: one solve uses one core, "
+        "so give a run no more than two cores. To use more cores, solve separate models in parallel "
+        "(for example one sweep point per femm_run_case); each run owns its own engine, so runs do not collide.",
         "Read pitfalls before trusting a result. Several FEMM failures are silent: the solve succeeds and the answer is wrong.",
     ],
     "units_and_conventions": [
