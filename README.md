@@ -9,7 +9,7 @@ It is not affiliated with FEMM. FEMM is not bundled; install it yourself.
 
 1. Install FEMM 5 from its [releases](https://github.com/dcm3c/femm-qt/releases)
    (Windows default folder `C:\femm-qt`; otherwise set `FEMM_DIR` or pass `femm_home`).
-2. `pip install femm-mcp-server`
+2. `pip install femm-mcp-server` (also installs `radia-mcp[modelir]`, which provides the ModelIR model format)
 3. Add the server to your MCP client, for example:
 
 ```json

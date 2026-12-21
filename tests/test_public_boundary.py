@@ -8,6 +8,9 @@ FORBIDDEN = re.compile(
     r"kindai|ksugahar@|@ele\.|codex|claude|kominami|kubota|yano\b|host ?100|flow2|groups\.io member",
     re.IGNORECASE)
 
+# The one public dependency that may be named.
+ALLOWED = re.compile(r"radia-mcp\[modelir\]")
+
 
 def _files():
     for p in [ROOT / "README.md", ROOT / "pyproject.toml", *ROOT.joinpath("docs").rglob("*"),
@@ -20,7 +23,7 @@ def test_no_private_terms():
     hits = []
     for p in _files():
         for i, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
-            if FORBIDDEN.search(line):
+            if FORBIDDEN.search(ALLOWED.sub("", line)):
                 hits.append(f"{p.relative_to(ROOT)}:{i}: {line.strip()[:120]}")
     assert not hits, "\n".join(hits)
 
