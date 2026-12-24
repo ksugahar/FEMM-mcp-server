@@ -43,6 +43,9 @@ BUILD_NOTES = (
     {"id": "ac_nonlinear_effective_bh", "fixed_in": "20261021",
      "scope": "time-harmonic magnetics with nonlinear materials",
      "effect": "the effective B-H curve changed in 5.0.20261013/20261021"},
+    {"id": "fractional_turns_truncated", "broken_through": "20261206",
+     "scope": "magnetics, block with a non-integer number of turns",
+     "effect": "mi_setblockprop drops the fraction without a message (57.5 becomes 57, 0.5 becomes 1)"},
 )
 
 
@@ -77,7 +80,16 @@ def build_notes(version: Any) -> list[dict]:
             out.append(note)
         if note.get("broken_in") == date:
             out.append(note)
+        if "broken_through" in note and date <= note["broken_through"]:
+            out.append(note)
     return out
+
+
+def truncates_turns(version: Any) -> bool | None:
+    """True if this build drops the fraction of the turns; None if the build is unknown."""
+    if build_date(version) is None:
+        return None
+    return any(n["id"] == "fractional_turns_truncated" for n in build_notes(version))
 
 
 def _product_version(exe: Path) -> str | None:

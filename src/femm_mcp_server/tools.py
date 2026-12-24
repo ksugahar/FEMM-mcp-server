@@ -104,10 +104,11 @@ def femm_check_case(case: dict | str) -> dict:
     """Check a neutral case description before building or solving it.
 
     Errors (undefined names, periodic boundaries not on exactly two sides, points
-    FEMM would merge, negative r in axisymmetric models) block the build; warnings
+    FEMM would merge, fractional turns on a FEMM build that truncates them, negative r
+    in axisymmetric models) block the build; warnings
     (no boundary condition, coarse mesh against the skin depth) do not.
     """
-    return cases.check_case(_case(case))
+    return cases.check_case(_case(case), femm5.discover().get("version"))
 
 
 @mcp.tool(annotations=WRITES)
@@ -118,7 +119,7 @@ def femm_build_case(case: dict | str, out_dir: str) -> dict:
     and prints the requested outputs as JSON. Run it with femm_run_case.
     """
     c = _case(case)
-    chk = cases.check_case(c)
+    chk = cases.check_case(c, femm5.discover().get("version"))
     if not chk["ok"]:
         return femm5.fail("case_invalid", "the case has errors", **chk)
     out = Path(out_dir).expanduser().resolve()

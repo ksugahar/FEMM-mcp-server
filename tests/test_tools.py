@@ -60,6 +60,31 @@ def test_skin_depth_warning():
     assert any("skin depth" in w for w in cases.check_case(c)["warnings"])
 
 
+def test_fractional_turns_by_build(tmp_path, monkeypatch):
+    c = _wire()
+    c["regions"][0]["turns"] = 57.5
+    old = cases.check_case(c, "FEMM 5.0.20261206")
+    assert not old["ok"] and any("drops the fraction of turns 57.5" in e for e in old["errors"])
+    assert cases.check_case(c, "FEMM 5.0.20270101")["ok"]
+    unknown = cases.check_case(c)
+    assert unknown["ok"] and any("not an integer" in w for w in unknown["warnings"])
+    monkeypatch.setattr(femm5, "discover", lambda *a: {"version": "FEMM 5.0.20261206"})
+    assert not tools.femm_check_case(c)["ok"]
+    assert tools.femm_build_case(c, str(tmp_path))["error_id"] == "case_invalid"
+    script = cases.write_script(c, "out")
+    compile(script, "frac", "exec")
+    assert "truncates_turns" in script and "truncates_turns" not in cases.write_script(_wire(), "out")
+
+
+def test_bad_turns_are_errors():
+    for bad in (0, "57", float("nan"), None):
+        c = _wire()
+        c["regions"][0]["turns"] = bad
+        assert any("turns must be" in e for e in cases.check_case(c)["errors"]), bad
+    c["regions"][0]["turns"] = 57.0
+    assert cases.check_case(c, "FEMM 5.0.20261206")["ok"]
+
+
 def test_run_needs_confirmation(tmp_path):
     out = tools.femm_build_case(_wire() | {"name": "w"}, str(tmp_path))
     assert out["ok"] and (tmp_path / "w.py").is_file()
@@ -73,7 +98,8 @@ def test_invalid_case_is_not_built(tmp_path):
 
 
 def test_build_notes_by_version():
-    assert femm5.build_notes("FEMM 5.0.20261206") == []
+    assert [n["id"] for n in femm5.build_notes("FEMM 5.0.20261206")] == ["fractional_turns_truncated"]
+    assert femm5.build_notes("FEMM 5.0.20261207") == []
     assert {n["id"] for n in femm5.build_notes("FEMM 5.0.20261101")} >= {"createmesh_returns_none", "edge_lamination_fill_factor"}
     assert femm5.build_notes("FEMM 4.2") == []
 

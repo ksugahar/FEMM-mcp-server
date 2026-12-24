@@ -6,6 +6,8 @@ import math
 from itertools import combinations
 from typing import Any
 
+from . import femm5
+
 PHYSICS = {
     "magnetics": {"doc": 0, "pre": "mi", "post": "mo", "ext": ".fem"},
     "electrostatics": {"doc": 1, "pre": "ei", "post": "eo", "ext": ".fee"},
@@ -90,8 +92,22 @@ def _arc_mid(p, q, angle):
     return (cx + r * math.cos(a0), cy + r * math.sin(a0))
 
 
-def check_case(case: dict) -> dict:
-    """Return {ok, errors, warnings}; errors block build/run, warnings do not."""
+TURNS_FIX = "use turns 1 and put turns x current in the circuit (circuit voltage and flux linkage are then per turn)"
+
+
+def _turns(region: dict) -> float:
+    """Number of turns of a region; raises ValueError unless it is a finite nonzero number."""
+    t = region.get("turns", 1)
+    if isinstance(t, bool) or not isinstance(t, (int, float)) or not math.isfinite(t) or t == 0:
+        raise ValueError(f"turns must be a finite nonzero number, not {t!r}")
+    return float(t)
+
+
+def check_case(case: dict, femm_version: str | None = None) -> dict:
+    """Return {ok, errors, warnings}; errors block build/run, warnings do not.
+
+    femm_version is the installed build ("FEMM 5.0.YYYYMMDD"), for checks that depend on it.
+    """
     errors: list[str] = []
     warnings: list[str] = []
     phys = case.get("physics")
@@ -188,6 +204,18 @@ def check_case(case: dict) -> dict:
             errors.append(f"regions[{i}]: material {mat!r} is not defined")
         if r.get("circuit") and r["circuit"] not in circuits:
             errors.append(f"regions[{i}]: circuit {r['circuit']!r} is not defined")
+        if phys == "magnetics":
+            try:
+                t = _turns(r)
+            except ValueError as exc:
+                errors.append(f"regions[{i}]: {exc}")
+            else:
+                truncates = femm5.truncates_turns(femm_version)
+                if not t.is_integer() and truncates:
+                    errors.append(f"regions[{i}]: {femm_version} drops the fraction of turns {t:g} without a message; {TURNS_FIX}")
+                elif not t.is_integer() and truncates is None:
+                    warnings.append(f"regions[{i}]: turns {t:g} is not an integer, and FEMM builds up to 5.0.20261206 "
+                                    f"drop the fraction without a message; {TURNS_FIX}")
         m = mats.get(mat) or {}
         sigma = float(m.get("sigma_MS_per_m", 0) or 0) * 1e6
         if phys == "magnetics" and freq > 0 and sigma > 0 and not m.get("lam_d"):
@@ -235,6 +263,10 @@ def write_script(case: dict, out_dir: str) -> str:
                     "    result['femm_version'] = femm.version",
                     f"    femm.newdocument({P['doc']})"]
     I = "    "
+    if phys == "magnetics" and any(not _turns(r).is_integer() for r in case.get("regions", [])):
+        # The run may use another FEMM than the one the case was checked against.
+        L.insert(-1, f"{I}if _f5.truncates_turns(femm.version) is not False: raise RuntimeError("
+                     f"f'{{femm.version}} may drop the fraction of the turns without a message; ' + {TURNS_FIX!r})")
     if phys == "magnetics":
         L.append(f"{I}femm.mi_probdef({freq!r}, {units!r}, {typ!r}, {prec!r}, {depth!r}, {angle!r})")
     elif phys == "current":
