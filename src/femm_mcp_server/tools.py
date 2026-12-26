@@ -7,7 +7,7 @@ from typing import Any
 
 from mcp.types import ToolAnnotations
 
-from . import __version__, benchmarks, cases, femm5, guide, modelir
+from . import __version__, benchmarks, cases, femm5, guide, modelir, modelir_lift
 from .runtime import mcp
 
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
@@ -95,9 +95,17 @@ def _answer(q: dict[str, Any]) -> Any:
                 "example": benchmarks.BENCHMARKS["skin_effect"]()[0]}
     if kind == "modelir":
         return guide.modelir_help()
+    if kind == "modelir_from_file":
+        path = Path(str(q.get("path", "")))
+        if not path.is_file():
+            raise ValueError(f"no such file: {path}")
+        try:
+            return modelir_lift.lift(path)
+        except modelir.ModelIRError as exc:
+            raise ValueError("this model cannot be written as ModelIR: " + "; ".join(exc.errors)) from exc
     if kind == "benchmarks":
         return benchmarks.listing()
-    raise ValueError(f"unknown kind {kind!r}; use guide, topics, topic, pitfalls, pyfemm, femm5_changes, case_schema, modelir or benchmarks")
+    raise ValueError(f"unknown kind {kind!r}; use guide, topics, topic, pitfalls, pyfemm, femm5_changes, case_schema, modelir, modelir_from_file or benchmarks")
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -106,7 +114,9 @@ def femm_inspect(queries: list[dict[str, Any]]) -> dict:
 
     Each query is {"kind": ...}: guide; topics; topic (name); pitfalls; pyfemm (API
     summary); femm5_changes (optional section); case_schema (with an example case);
-    modelir (what a ModelIR record needs, with an example); benchmarks. At most 20 queries.
+    modelir (what a ModelIR record needs, with an example); modelir_from_file (path of a .fem
+    or .fee file: its physics and drawing as a ModelIR record, without outputs); benchmarks.
+    At most 20 queries.
     """
     if not queries or len(queries) > MAX_QUERIES:
         raise ValueError(f"give 1 to {MAX_QUERIES} queries")

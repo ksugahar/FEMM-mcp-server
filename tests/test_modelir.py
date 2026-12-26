@@ -191,3 +191,75 @@ def test_live_axisymmetric_solenoid_energy_and_inductance(tmp_path):
     assert out["L"] == pytest.approx(MU0 * 100**2 * area / (0.05 + 0.9 * 0.011), rel=0.02)
     assert 2 * out["W"] / 4 == pytest.approx(out["L"], rel=0.005)
     assert abs(out["F"][1]) < 0.02
+
+
+def _plate(d=1e-3, sigma=5.8e7, xi=2.0):
+    """Conducting plate 1 x 8 mm in a uniform alternating field of 1 T peak along its long side."""
+    f = (xi / d) ** 2 / (math.pi * MU0 * sigma)
+    rec = {"name": "plate", "length_unit": "mm", "formulation": "magnetodynamic_A",
+           "geometry": {"depth_m": 1.0, "applied_field_T": {"outer": [0, 1.0, 0]}, "planar_section": {"space": "planar",
+               "shapes": [{"shape": "polygon", "closed": False, "points": [[x, -4], [x, 4]], "boundary": "outer"} for x in (-0.5, 0.5)]
+               + [{"shape": "polygon", "closed": False, "points": [[-0.5, y], [0.5, y]]} for y in (-4, 4)],
+               "regions": [{"domain": "plate", "at": [0, 0], "mesh_size": 0.05}]}},
+           "materials": [{"name": "cu", "domain": "plate", "kind": "linear", "conductivity": sigma}],
+           "boundary_conditions": [{"boundary": "outer", "kind": "magnetic_insulation"}],
+           "study": {"kind": "frequency", "frequency": f},
+           "outputs": [{"name": "P", "kind": "heat_rate", "target": "plate"}]}
+    classical = sigma * (2 * math.pi * f * d) ** 2 / 24 * d * 8e-3
+    return rec, classical * 3 / xi * (math.sinh(xi) - math.sin(xi)) / (math.cosh(xi) - math.cos(xi))
+
+
+def test_applied_field_and_angle():
+    case, _ = modelir.to_case(_plate()[0])
+    assert case["boundaries"][0]["a1"] == -1e-3 and case["boundaries"][0]["a2"] == 0
+    bad = _plate()[0]
+    bad["geometry"]["applied_field_T"] = {"outer": [0, 0, 1]}
+    assert "tesla" in _errors(bad)
+    rotor = _magnet()
+    a = math.radians(195)
+    rotor["materials"][0]["magnetization_dir"] = [math.cos(a), math.sin(a), 0]
+    assert next(r["magdir"] for r in modelir.to_case(rotor)[0]["regions"] if "magdir" in r) == -165
+
+
+def test_radial_magnet_and_region_group():
+    rec = _magnet()
+    del rec["materials"][0]["magnetization_dir"]
+    rec["geometry"].update(radial_magnetization={"pm": {"sign": -1, "origin_m": [0, 0, 0]}}, region_groups={"rotor": ["pm", "gap"]})
+    rec["outputs"] = [{"name": "T", "kind": "torque", "target": "rotor"}]
+    case, _ = modelir.to_case(rec)
+    assert case["outputs"][0]["regions"] == [[5, 0], [11, 0]]
+    assert case["regions"][0]["magdir"] == "theta+180"
+    rec["geometry"]["region_groups"] = {"rotor": ["pm", "nothing"]}
+    assert "region_groups" in _errors(rec)
+
+
+def test_lift_names_what_it_cannot_say(tmp_path):
+    p = tmp_path / "x.fem"
+    p.write_text("[Frequency] = 0\n[Depth] = 1\n[LengthUnits] = millimeters\n[ProblemType] = planar\n[BdryProps] = 1\n"
+                 "<BeginBdry>\n<BdryName> = \"p\"\n<BdryType> = 4\n<EndBdry>\n[NumPoints] = 2\n0\t0\t0\t0\n1\t0\t0\t0\n"
+                 "[NumSegments] = 1\n0\t1\t-1\t1\t0\t0\n", encoding="utf-8")
+    a = tools.femm_inspect([{"kind": "modelir_from_file", "path": str(p)}])["answers"][0]
+    assert not a["ok"] and "'p'" in a["error"]
+
+
+@LIVE
+def test_live_plate_in_applied_field(tmp_path):
+    rec, ref = _plate()
+    # A is held on the two long faces, so the mean flux density is 1 T as in the lamination formula.
+    assert _solve(rec, tmp_path)["P"] == pytest.approx(ref, rel=0.02)
+
+
+@LIVE
+@pytest.mark.parametrize("make", [_wires, _magnet, lambda: _plate()[0]])
+def test_live_model_file_gives_the_same_result(make, tmp_path):
+    rec = make()
+    first = _solve(rec, tmp_path / "a")
+    back = tools.femm_inspect([{"kind": "modelir_from_file", "path": str(next((tmp_path / "a").glob("*.fem")))}])["answers"][0]
+    assert back["ok"], back
+    back = back["result"]
+    at = {m["domain"]: next(r["at"] for r in rec["geometry"]["planar_section"]["regions"] if r["domain"] == m["domain"]) for m in rec["materials"]}
+    new = {tuple(r["at"]): r["domain"] for r in back["geometry"]["planar_section"]["regions"]}
+    back["outputs"] = [dict(o, target=new[tuple(at[o["target"]])]) if o.get("target") in at else o for o in rec["outputs"]]
+    second = _solve(back, tmp_path / "b")
+    for k, v in first.items():
+        assert second[k] == pytest.approx(v, rel=1e-9, abs=1e-9)

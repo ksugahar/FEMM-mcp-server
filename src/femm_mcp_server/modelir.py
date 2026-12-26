@@ -28,6 +28,11 @@ SECTION_SCHEMA = {
         "regions": "[{domain: name used by materials and sources, or null for a hole; at: [x, y] inside it; "
                    "mesh_size (optional)}] in length_unit",
     },
+    "geometry.radial_magnetization": "optional, planar: {domain: {sign: 1 outward | -1 inward, origin_m: [0, 0, 0]}} "
+                                     "in place of magnetization_dir",
+    "geometry.applied_field_T": "optional, planar magnetics: {boundary label: [Bx, By, 0]}, the uniform outside field held on a "
+                                "magnetic_insulation boundary (peak value in a frequency study)",
+    "geometry.region_groups": "optional: {group: [domains]}, a name for several domains used as an output target",
     "outputs": "point and points are [x, y, 0] or [r, z, 0] in metres",
 }
 _SHAPE_KEYS = {"polygon": {"points", "closed"}, "circle": {"center", "radius"}, "rect": {"corners"},
@@ -37,14 +42,15 @@ _NATURAL = {"magnetics": {"perfect_magnetic_conductor", "symmetry_tangentialH0",
             "heat": {"thermal_insulation", "continuity"}}
 _POTENTIAL = {"electrostatics": {"electric_potential", "ground"}, "current": {"electric_potential", "ground"},
               "heat": {"fixed_temperature"}}
-_DOMAIN_OUTPUTS = {"magnetics": {"energy", "force_maxwell", "torque"}, "electrostatics": {"energy"},
+_DOMAIN_OUTPUTS = {"magnetics": {"energy", "force_maxwell", "torque", "heat_rate"}, "electrostatics": {"energy"},
                    "current": set(), "heat": set()}
 # Block integral types: weighted stress tensor force and torque, stored energy.
 _FX, _FY, _TORQUE = 18, 19, 22
+_LOSS = 4  # resistive loss
 _ENERGY = {"magnetics": 2, "electrostatics": 0}
 _POINT_OUTPUTS = {"magnetics": {"B_at_point": "T"}, "electrostatics": {"potential": "V"},
                   "current": {"potential": "V"}, "heat": {"temperature": "K"}}
-_LUMPED = {"magnetics": {"flux": "Wb", "inductance": "H"}, "electrostatics": {"capacitance": "F"},
+_LUMPED = {"magnetics": {"flux": "Wb", "inductance": "H", "resistance": "ohm"}, "electrostatics": {"capacitance": "F"},
            "current": {"resistance": "ohm"}, "heat": {"heat_rate": "W"}}
 
 
@@ -109,7 +115,7 @@ def to_case(record: dict) -> tuple[dict, list[str]]:
     sec = geo.get("planar_section")
     if not isinstance(sec, dict):
         raise ModelIRError(err + ["geometry.planar_section is missing: FEMM meshes drawn curves and cannot import a mesh"])
-    err += [f"geometry.{k} is not supported" for k in sorted(set(geo) - {"planar_section", "depth_m"})]
+    err += [f"geometry.{k} is not supported" for k in sorted(set(geo) - {"planar_section", "depth_m", "radial_magnetization", "region_groups", "applied_field_T"})]
     err += [f"planar_section.{k} is unknown" for k in sorted(set(sec) - {"space", "shapes", "regions"})]
     space = sec.get("space")
     if space not in ("planar", "axisymmetric"):
@@ -165,6 +171,11 @@ def to_case(record: dict) -> tuple[dict, list[str]]:
         regions.append(out)
         if r["domain"] is not None:
             domains.setdefault(r["domain"], []).append(out)
+    radial = geo.get("radial_magnetization") or {}
+    err += [f"radial_magnetization {d!r} needs a permanent_magnet material" for d in radial
+            if not any(m["domain"] == d and m["kind"] == "permanent_magnet" for m in ir["materials"])]
+    if radial and axi:
+        err.append("radial_magnetization needs a planar model")
     mats: dict[str, dict] = {}
     for m in ir["materials"]:
         d = m["domain"]
@@ -174,7 +185,7 @@ def to_case(record: dict) -> tuple[dict, list[str]]:
         if d not in domains:
             err.append(f"material {m['name']!r}: domain {d!r} is not in planar_section.regions")
             continue
-        mats[d] = _material(m, phys, harmonic, domains[d], err, warn, axi, asdict(Material("x", "x")))
+        mats[d] = _material(m, phys, harmonic, domains[d], err, warn, radial.get(d), asdict(Material("x", "x")))
         if mats[d].get("bh") and not st["nonlinear"]:
             err.append(f"material {m['name']!r} has a B-H curve but study.nonlinear is false")
     err += [f"domain {d!r} has no material" for d in domains if d not in mats]
@@ -224,6 +235,14 @@ def to_case(record: dict) -> tuple[dict, list[str]]:
 
     # Boundary conditions
     bounds, conductors, assigned = [], [], {}
+    applied = geo.get("applied_field_T") or {}
+    if applied and (phys != "magnetics" or axi):
+        err.append("applied_field_T needs a planar magnetics model")
+    for lab, f in applied.items():
+        if not isinstance(f, (list, tuple)) or len(f) != 3 or not all(_number(v) for v in f) or f[2]:
+            err.append(f"applied_field_T {lab!r} must be [Bx, By, 0] in tesla")
+        if not any(b["boundary"] == lab and b["kind"] == "magnetic_insulation" for b in ir["boundary_conditions"]):
+            err.append(f"applied_field_T {lab!r} needs a magnetic_insulation condition on that boundary")
     for b in ir["boundary_conditions"]:
         lab, kind, val = b["boundary"], b["kind"], b["value"]
         if lab in assigned:
@@ -240,6 +259,9 @@ def to_case(record: dict) -> tuple[dict, list[str]]:
             if val:
                 err.append(f"boundary {lab!r}: {kind} takes no value")
             bounds.append({"name": lab, "kind": "dirichlet", "value": 0})
+            if kind == "magnetic_insulation" and lab in applied and not err:
+                bx, by, _ = applied[lab]
+                bounds[-1].update(a1=-by * scale, a2=bx * scale)
         elif kind in _POTENTIAL.get(phys, ()):
             if kind == "ground" and val:
                 err.append(f"boundary {lab!r}: ground takes no value")
@@ -266,8 +288,14 @@ def to_case(record: dict) -> tuple[dict, list[str]]:
     named: list[dict] = []
     box = _box(shapes)
     default = asdict(Output("x", "x"))
+    targets = dict(domains)
+    for g, members in (geo.get("region_groups") or {}).items():
+        if g in domains or not members or any(d not in domains for d in members) or len(set(members)) != len(members):
+            err.append(f"region_groups {g!r} must be a new name for a list of different domains")
+        else:
+            targets[g] = [r for d in members for r in domains[d]]
     for o in ir["outputs"]:
-        err += [f"output {o['name']!r}: {e}" for e in _output(o, phys, axi, scale, box, domains, circuits, conductors, mats,
+        err += [f"output {o['name']!r}: {e}" for e in _output(o, phys, axi, scale, box, domains, targets, circuits, conductors, mats,
                                                               harmonic, raw, named, default)]
     if ms["symmetry_fraction"] != 1 and any(n["kind"] not in _POINT_OUTPUTS[phys] for n in named):
         err.append("mesh.symmetry_fraction other than 1 is supported for point outputs only")
@@ -301,7 +329,8 @@ def _direction(d: Any, axi: bool) -> int | None:
     return 1 if d[2] > 0 else -1
 
 
-def _material(m: dict, phys: str, harmonic: bool, regs: list[dict], err: list, warn: list, axi: bool, default: dict) -> dict:
+def _material(m: dict, phys: str, harmonic: bool, regs: list[dict], err: list, warn: list, radial: dict | None,
+              default: dict) -> dict:
     n = m["name"]
     used = {"name", "domain", "kind"}
     out: dict[str, Any] = {}
@@ -324,12 +353,21 @@ def _material(m: dict, phys: str, harmonic: bool, regs: list[dict], err: list, w
         if m["kind"] == "permanent_magnet":
             mu = m["recoil_relative_permeability"] or mu
             d = m["magnetization_dir"]
-            if not d or len(d) != 3 or d[2] or not math.hypot(d[0], d[1]) or not _number(m["br"]) or m["br"] <= 0:
+            if radial is not None:
+                if d or radial.get("sign") not in (1, -1) or any(radial.get("origin_m") or ()) or set(radial) - {"sign", "origin_m"}:
+                    err.append(f"material {n!r}: radial magnetization needs sign 1 or -1, the origin as centre and no magnetization_dir")
+                if not _number(m["br"]) or m["br"] <= 0:
+                    err.append(f"material {n!r}: a permanent magnet needs br > 0")
+                else:
+                    out["H_c"] = m["br"] / (MU0 * mu)
+                for r in regs:
+                    r["magdir"] = "theta" if radial.get("sign") == 1 else "theta+180"
+            elif not d or len(d) != 3 or d[2] or not math.hypot(d[0], d[1]) or not _number(m["br"]) or m["br"] <= 0:
                 err.append(f"material {n!r}: a permanent magnet needs br > 0 and an in-plane magnetization_dir [x, y, 0]")
             else:
                 out["H_c"] = m["br"] / (MU0 * mu)
                 for r in regs:
-                    r["magdir"] = math.degrees(math.atan2(d[1], d[0]))
+                    r["magdir"] = round(math.degrees(math.atan2(d[1], d[0])), 10)
             if harmonic:
                 err.append(f"material {n!r}: a permanent magnet has no meaning in a frequency study")
         bh = _bh(m, err)
@@ -399,8 +437,8 @@ def _box(shapes: list[dict]) -> tuple[float, float, float, float] | None:
     return (min(p[0] for p in pts), min(p[1] for p in pts), max(p[0] for p in pts), max(p[1] for p in pts)) if pts else None
 
 
-def _output(o: dict, phys: str, axi: bool, scale: float, box: Any, domains: dict, circuits: dict, conductors: list, mats: dict,
-            harmonic: bool, raw: list, named: list, default: dict) -> list[str]:
+def _output(o: dict, phys: str, axi: bool, scale: float, box: Any, domains: dict, targets: dict, circuits: dict,
+            conductors: list, mats: dict, harmonic: bool, raw: list, named: list, default: dict) -> list[str]:
     kind, target = o["kind"], o["target"]
     e: list[str] = []
     n: dict[str, Any] = {"name": o["name"], "kind": kind, "first": len(raw)}
@@ -424,19 +462,19 @@ def _output(o: dict, phys: str, axi: bool, scale: float, box: Any, domains: dict
         e += [f"{k} is not used by {kind}" for k in _unused(o, default, {"name", "kind", "target", "torque_method"})]
         if o["torque_method"] not in (None, "weighted_stress_tensor"):
             e.append("torque_method must be weighted_stress_tensor in FEMM")
-        if harmonic:
-            e.append(f"{kind} is supported in stationary studies only")
+        if harmonic != (kind == "heat_rate"):
+            e.append(f"{kind} is supported in {'frequency' if kind == 'heat_rate' else 'stationary'} studies only")
         if kind == "torque" and axi:
             e.append("torque needs a planar model")
         if target is None and kind == "energy":
             at = [r["at"] for regs in domains.values() for r in regs]
-        elif target in domains:
-            at = [r["at"] for r in domains[target]]
+        elif target in targets:
+            at = [r["at"] for r in targets[target]]
         else:
-            return e + [f"target {target!r} is not a domain"]
-        for t in {"energy": [_ENERGY[phys]], "torque": [_TORQUE], "force_maxwell": [_FY] if axi else [_FX, _FY]}[kind]:
+            return e + [f"target {target!r} is not a domain or region group"]
+        for t in {"energy": [_ENERGY[phys]], "heat_rate": [_LOSS], "torque": [_TORQUE], "force_maxwell": [_FY] if axi else [_FX, _FY]}[kind]:
             raw.append({"kind": "block_integral", "regions": at, "type": t})
-        n["unit"] = {"energy": "J", "torque": "N*m", "force_maxwell": "N"}[kind]
+        n["unit"] = {"energy": "J", "heat_rate": "W", "torque": "N*m", "force_maxwell": "N"}[kind]
         n["axi"] = axi
         if kind == "energy" and any(mats.get(d, {}).get("H_c") for d in domains):
             e.append("energy is not supported with permanent magnets: the reference state is a matter of definition")
@@ -447,6 +485,8 @@ def _output(o: dict, phys: str, axi: bool, scale: float, box: Any, domains: dict
             if target not in circuits:
                 return e + [f"target {target!r} is not a coil"]
             raw.append({"kind": "circuit", "name": target})
+            if kind == "resistance" and not circuits[target]["current"]:
+                e.append("resistance needs a nonzero current in the target coil")
             if kind == "inductance":
                 others = [c for c in circuits.values() if c["name"] != target and c["current"]]
                 if others or not circuits[target]["current"] or any(m.get("H_c") or m.get("J") for m in mats.values()):
@@ -492,11 +532,11 @@ def results(named: list[dict], outs: list[dict], phys: str) -> list[dict]:
         elif kind == "force_maxwell":
             v = [num(p["value"]) for p in part]
             value = [0.0, v[0], 0.0] if n["axi"] else [v[0], v[1], 0.0]
-        elif kind in ("energy", "torque"):
+        elif kind in ("energy", "torque") or (kind == "heat_rate" and phys == "magnetics"):
             value = num(part[0]["value"])
         elif phys == "magnetics":
-            i, _, flux = (num(x) for x in part[0]["current_voltage_flux"])
-            value = flux / i if kind == "inductance" else flux
+            i, volt, flux = (num(x) for x in part[0]["current_voltage_flux"])
+            value = {"flux": lambda: flux, "inductance": lambda: flux / i, "resistance": lambda: (volt / i).real}[kind]()
         else:
             v, total = (num(x) for x in part[0]["value_and_total"])
             value = {"capacitance": lambda: total / v, "resistance": lambda: v / total, "heat_rate": lambda: total}[kind]()

@@ -8,7 +8,6 @@ refuses a session that did not launch its own process.
 """
 from __future__ import annotations
 
-import csv
 import importlib.util
 import json
 import os
@@ -26,7 +25,6 @@ DEFAULT_INSTALL = Path(r"C:\femm-qt") if os.name == "nt" else Path("/usr/local")
 DEFAULT_PORT = 48015
 RELEASES_API = "https://api.github.com/repos/dcm3c/femm-qt/releases/latest"
 _VERSION_RE = re.compile(r"^FEMM 5\.0\.(\d{8})(?:-\d+)?$")
-_IMAGES = {"femm_gui.exe", "femm_headless.exe", "femm_headlessw.exe"}
 RESULT_MARK = "@@FEMM_MCP_JSON@@"
 
 MINIMUM_RECOMMENDED_BUILD = "20261112"
@@ -240,61 +238,114 @@ def session(femm_home: str = ""):
             pass
 
 
-def _femm_pids() -> set[int]:
-    if os.name != "nt":
-        return set()
-    try:
-        out = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True, timeout=20).stdout
-    except Exception:  # noqa: BLE001
-        return set()
-    pids = set()
-    for row in csv.reader((out or "").splitlines()):
-        if len(row) >= 2 and row[0].strip().lower() in _IMAGES:
+class _OwnedTree:
+    """A child process and everything it starts, and nothing else.
+
+    On Windows the child starts suspended inside a job object, so engines and solvers belong
+    to the job from their first instruction. Elsewhere it leads its own process group.
+    """
+
+    def __init__(self, argv: list[str], **kw: Any):
+        if os.name != "nt":
+            self.proc = subprocess.Popen(argv, start_new_session=True, **kw)
+            return
+        import ctypes
+        from ctypes import wintypes as w
+
+        self._k = k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.CreateJobObjectW.restype = w.HANDLE
+        k.CreateJobObjectW.argtypes = [ctypes.c_void_p, w.LPCWSTR]
+        k.AssignProcessToJobObject.argtypes = [w.HANDLE, w.HANDLE]
+        k.QueryInformationJobObject.argtypes = [w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD, ctypes.c_void_p]
+        k.TerminateJobObject.argtypes = [w.HANDLE, w.UINT]
+        k.CloseHandle.argtypes = [w.HANDLE]
+        nt = ctypes.WinDLL("ntdll")
+        nt.NtResumeProcess.argtypes = [w.HANDLE]
+        self._job = k.CreateJobObjectW(None, None)
+        if not self._job:
+            raise ctypes.WinError(ctypes.get_last_error())
+        suspended = 0x4
+        self.proc = subprocess.Popen(argv, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP | suspended, **kw)
+        handle = int(self.proc._handle)
+        if not k.AssignProcessToJobObject(self._job, handle):
+            error = ctypes.WinError(ctypes.get_last_error())
+            self.proc.kill()
+            k.CloseHandle(self._job)
+            raise error
+        nt.NtResumeProcess(handle)
+
+    def pids(self) -> list[int]:
+        """Live processes of the tree (Windows only)."""
+        if os.name != "nt":
+            return []
+        import ctypes
+
+        size = 1024
+
+        class PidList(ctypes.Structure):
+            _fields_ = [("assigned", ctypes.c_uint32), ("listed", ctypes.c_uint32), ("pid", ctypes.c_size_t * size)]
+
+        info = PidList()
+        basic_process_id_list = 3
+        if not self._k.QueryInformationJobObject(self._job, basic_process_id_list, ctypes.byref(info), ctypes.sizeof(info), None):
+            return []
+        return sorted(int(x) for x in info.pid[:info.listed])
+
+    def end(self) -> list[int]:
+        """Stop whatever is still running and return its PIDs."""
+        if os.name != "nt":
+            import signal
+
             try:
-                pids.add(int(row[1].replace(",", "")))
-            except ValueError:
+                os.killpg(self.proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
                 pass
-    return pids
+            return []
+        left = self.pids()
+        self._k.TerminateJobObject(self._job, 1)
+        self._k.CloseHandle(self._job)
+        return left
 
 
 def run_worker(code: str, timeout: float, cwd: str | None = None) -> dict:
     """Run ``code`` in a child Python with a hard timeout.
 
-    The child prints ``RESULT_MARK + json`` as its result. FEMM processes that
-    did not exist before the run are removed afterwards; others are untouched.
+    The child prints ``RESULT_MARK + json`` as its result. Processes the child started are
+    removed afterwards; every other process, such as the FEMM of a parallel run, is untouched.
     """
     if not live_allowed():
         return fail("live_disabled", "live FEMM runs are switched off (FEMM_MCP_ALLOW_LIVE=0)")
-    before = _femm_pids()
     src = str(Path(__file__).resolve().parents[1])
     env = dict(os.environ, PYTHONPATH=src + os.pathsep + os.environ.get("PYTHONPATH", ""), PYTHONIOENCODING="utf-8")
     with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as fh:
         fh.write(code)
         script = fh.name
-    flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
     timed_out = False
+    leftover: list[int] = []
     try:
-        proc = subprocess.Popen([sys.executable, "-B", script], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                text=True, encoding="utf-8", errors="replace", cwd=cwd, env=env, creationflags=flags)
+        tree = _OwnedTree([sys.executable, "-B", script], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", cwd=cwd, env=env)
+        proc = tree.proc
         try:
             out, err = proc.communicate(timeout=timeout)
+            leftover = tree.end()
         except subprocess.TimeoutExpired:
             timed_out = True
-            proc.kill()
+            leftover = tree.end()
             out, err = proc.communicate()
+        except BaseException:
+            tree.end()
+            raise
     finally:
         os.unlink(script)
-    leftover = sorted(_femm_pids() - before)
-    for pid in leftover:
-        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, timeout=20)
     if timed_out:
-        return fail("timeout", f"worker exceeded {timeout:g} s", removed_femm_pids=leftover)
+        return fail("timeout", f"worker exceeded {timeout:g} s", removed_pids=leftover)
     if RESULT_MARK not in (out or ""):
         return fail("worker_failed", "worker returned no result", exit_code=proc.returncode,
-                    stdout_tail=(out or "")[-800:], stderr_tail=(err or "")[-800:], removed_femm_pids=leftover)
+                    stdout_tail=(out or "")[-800:], stderr_tail=(err or "")[-800:], removed_pids=leftover)
     result = json.loads(out.rsplit(RESULT_MARK, 1)[1].strip().splitlines()[0])
     if isinstance(result, dict):
-        result.setdefault("removed_femm_pids", leftover)
+        result.setdefault("removed_pids", leftover)
         if err and err.strip():
             result.setdefault("stderr_tail", err[-800:])
     return result

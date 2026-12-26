@@ -47,7 +47,8 @@ CASE_SCHEMA = {
     "materials": "[{name, <fields of MATERIAL_FIELDS[physics]>, bh: [[B,H],...] (magnetics, optional)}]",
     "circuits": "magnetics: [{name, current, series (default true)}]",
     "conductors": "electrostatics/heat/current: [{name, value (V or K), fixed (default true)}]",
-    "boundaries": "[{name, kind, value, c0, c1, h, t_inf, beta}] kinds per physics: BOUNDARY_KINDS",
+    "boundaries": ("[{name, kind, value, c0, c1, h, t_inf, beta, a1, a2}] kinds per physics: BOUNDARY_KINDS; "
+                   "a1, a2: magnetics dirichlet A = value + a1 x + a2 y, x and y in model units"),
     "geometry": ("[{shape: polygon|circle|rect|arc, points | center+radius | corners | start+end+angle, "
                  "boundary (name), conductor (name, non-magnetic only), maxseg (deg, arcs)}]"),
     "regions": "[{at: [x,y], material ('<No Mesh>' allowed), mesh_size (0 = automatic), circuit, turns, magdir, group}]",
@@ -288,7 +289,7 @@ def write_script(case: dict, out_dir: str) -> str:
         fmt = BOUNDARY_KINDS[phys][b["kind"]]
         val, c0, c1 = b.get("value", 0), b.get("c0", 0), b.get("c1", 0)
         if phys == "magnetics":
-            args = [val, 0, 0, 0, 0, 0, c0, c1, fmt]
+            args = [val, b.get("a1", 0), b.get("a2", 0), 0, 0, 0, c0, c1, fmt]
         elif phys == "heat":
             args = [fmt, val if b["kind"] == "dirichlet" else 0, val if b["kind"] == "heat_flux" else 0,
                     b.get("t_inf", 0), b.get("h", 0), b.get("beta", 0)]

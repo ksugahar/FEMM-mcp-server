@@ -117,3 +117,43 @@ def test_guide_states_single_threaded_solver():
 def test_guide_states_no_external_mesh():
     from femm_mcp_server.guide import GUIDE
     assert any("no external mesh import" in line for line in GUIDE["read_first"])
+
+
+def test_worker_removes_its_own_tree_and_nothing_else():
+    """A process started by someone else during a run must survive it; the worker's own must not."""
+    import subprocess
+    import sys
+    import threading
+    import time
+
+    started = "import subprocess, sys, json\np = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+    emit = "sys.stdout.write('@@FEMM_MCP_JSON@@' + json.dumps({'ok': True, 'pid': p.pid}) + '\\n'); sys.stdout.flush()\n"
+    others = []
+
+    def start_other():
+        time.sleep(0.5)
+        others.append(subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"]))
+
+    th = threading.Thread(target=start_other)
+    th.start()
+    # The orphan keeps stdout open, so the run ends by its timeout.
+    r = femm5.run_worker(started + emit + "import time; time.sleep(30)\n", timeout=3)
+    th.join()
+    try:
+        assert r["error_id"] == "timeout"
+        assert others[0].poll() is None
+        if sys.platform == "win32":
+            assert len(r["removed_pids"]) >= 2 and others[0].pid not in r["removed_pids"]
+    finally:
+        others[0].kill()
+
+
+def test_worker_result_and_leftovers():
+    import sys
+    code = ("import subprocess, sys, json\n"
+            "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "sys.stdout.write('@@FEMM_MCP_JSON@@' + json.dumps({'ok': True, 'pid': p.pid}) + '\\n')\n")
+    r = femm5.run_worker(code, timeout=20)
+    assert r["ok"]
+    if sys.platform == "win32":
+        assert r["pid"] in r["removed_pids"]
