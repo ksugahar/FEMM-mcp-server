@@ -10,6 +10,8 @@ GUIDE = {
         "Order: femm_detect -> femm_inspect(guide) -> write a case description -> femm_check_case -> "
         "femm_build_case -> femm_run_case(confirm=true) -> femm_read_results. Use femm_check_contract "
         "to confirm an installation against closed-form benchmarks.",
+        "A model kept in the solver-neutral ModelIR format can be given to femm_check_case and femm_build_case "
+        "directly; look up {\"kind\": \"modelir\"} for what FEMM needs in it.",
         "Every live run launches its own femm_headless on a fresh TCP port in a child process with a hard "
         "timeout, and removes only FEMM processes it created. Never point a script at a port another engine uses.",
         "Before comparing numbers across FEMM builds, look up femm5_changes for the quantity involved: "
@@ -131,3 +133,45 @@ PYFEMM_API = {
 
 def femm5_changes() -> dict:
     return json.loads(resources.files("femm_mcp_server").joinpath("data/femm5_changes.json").read_text(encoding="utf-8"))
+
+
+MODELIR_EXAMPLE = {
+    "name": "two_wires", "formulation": "magnetostatic_A", "length_unit": "mm",
+    "geometry": {"depth_m": 1.0, "planar_section": {
+        "space": "planar",
+        "shapes": [{"shape": "circle", "center": [0, 0], "radius": 300, "maxseg": 1, "boundary": "outer"},
+                   {"shape": "circle", "center": [0, 0], "radius": 30, "maxseg": 2},
+                   {"shape": "circle", "center": [-10, 0], "radius": 2, "maxseg": 1},
+                   {"shape": "circle", "center": [10, 0], "radius": 2, "maxseg": 1}],
+        "regions": [{"domain": "air", "at": [0, 150]},
+                    {"domain": "air", "at": [0, 20], "mesh_size": 0.8}, {"domain": "wire1", "at": [-10, 0], "mesh_size": 0.67},
+                    {"domain": "wire2", "at": [10, 0], "mesh_size": 0.67}]}},
+    "materials": [{"name": "air", "domain": "air"}, {"name": "copper", "domain": "wire1", "kind": "linear"},
+                  {"name": "copper", "domain": "wire2", "kind": "linear"}],
+    "sources": [{"name": "I1", "kind": "coil", "domain": "wire1", "current": 1.0, "direction": [0, 0, 1]},
+                {"name": "I2", "kind": "coil", "domain": "wire2", "current": 1.0, "direction": [0, 0, 1]}],
+    "boundary_conditions": [{"boundary": "outer", "kind": "magnetic_insulation"}],
+    "outputs": [{"name": "force_on_wire2", "kind": "force_maxwell", "target": "wire2"},
+                {"name": "B_mid", "kind": "B_at_point", "point": [0.0, 0.01, 0.0]}],
+}
+
+
+def modelir_help() -> dict:
+    from . import modelir as m
+
+    return {
+        "section": m.SECTION_SCHEMA,
+        "formulations": m.FORMULATIONS,
+        "length_units": sorted(m.UNITS),
+        "point_outputs": m._POINT_OUTPUTS, "lumped_outputs": m._LUMPED,
+        "domain_outputs": {k: sorted(v) for k, v in m._DOMAIN_OUTPUTS.items()},
+        "rules": [
+            "geometry.planar_section is this server's member of the free-form ModelIR geometry record; a mesh cannot be used.",
+            "Drawn coordinates and mesh sizes are in length_unit. Output points are in metres.",
+            "Anything FEMM cannot represent (couplings, motion, open-boundary transforms, unknown fields) is an error.",
+            "Fixed potentials and temperatures become FEMM conductors, so their total charge, current or heat is available.",
+            "Coils with the same name are one circuit: give the return side direction [0, 0, -1].",
+            "Currents of a frequency study are peak values.",
+        ],
+        "example": MODELIR_EXAMPLE,
+    }

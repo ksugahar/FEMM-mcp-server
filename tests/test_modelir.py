@@ -1,0 +1,193 @@
+import copy
+import math
+import os
+
+import pytest
+
+from femm_mcp_server import cases, femm5, modelir, tools
+from femm_mcp_server.guide import MODELIR_EXAMPLE
+
+LIVE = pytest.mark.skipif(not femm5.discover().get("headless_exe") or os.environ.get("FEMM_MCP_LIVE_TESTS") != "1",
+                          reason="needs FEMM 5 and FEMM_MCP_LIVE_TESTS=1")
+MU0, EPS0 = 4e-7 * math.pi, 8.8541878188e-12
+
+
+def _wires():
+    return copy.deepcopy(MODELIR_EXAMPLE)
+
+
+def _errors(rec):
+    with pytest.raises(modelir.ModelIRError) as e:
+        modelir.to_case(rec)
+    return " ".join(e.value.errors)
+
+
+def _coax(formulation, prop, value, kinds, outputs):
+    """a = 10 mm, b = 20 mm, 1 m deep; the inner surface carries the excitation."""
+    return {"name": "coax", "formulation": formulation, "length_unit": "mm",
+            "geometry": {"depth_m": 1.0, "planar_section": {"space": "planar",
+                "shapes": [{"shape": "circle", "center": [0, 0], "radius": 10, "boundary": "inner"},
+                           {"shape": "circle", "center": [0, 0], "radius": 20, "boundary": "outer"}],
+                "regions": [{"domain": "gap", "at": [0, 15], "mesh_size": 0.5}, {"domain": None, "at": [0, 0]}]}},
+            "materials": [{"name": "m", "domain": "gap", "kind": "linear", prop: value}],
+            "boundary_conditions": [{"boundary": "inner", **kinds[0]}, {"boundary": "outer", **kinds[1]}],
+            "outputs": outputs}
+
+
+def _magnet():
+    return {"name": "rotor", "length_unit": "mm",  "formulation": "magnetostatic_A",
+            "geometry": {"depth_m": 0.001, "planar_section": {"space": "planar",
+                "shapes": [{"shape": "circle", "center": [0, 0], "radius": r} for r in (10, 12)]
+                + [{"shape": "circle", "center": [0, 0], "radius": 22, "boundary": "outer"}],
+                "regions": [{"domain": "pm", "at": [5, 0]}, {"domain": "gap", "at": [11, 0]}, {"domain": "iron", "at": [17, 0]}]}},
+            "materials": [{"name": "pm", "domain": "pm", "kind": "permanent_magnet", "br": 1.0, "magnetization_dir": [0, 1, 0]},
+                          {"name": "air", "domain": "gap"},
+                          {"name": "iron", "domain": "iron", "kind": "linear", "mu_r": 1000}],
+            "boundary_conditions": [{"boundary": "outer", "kind": "magnetic_insulation"}],
+            "outputs": [{"name": "B", "kind": "B_at_point", "point": [0, 0.011, 0]}]}
+
+
+def test_example_converts_and_compiles(tmp_path):
+    chk = tools.femm_check_case(_wires())
+    assert chk["ok"] and chk["source"] == "ModelIR", chk
+    c = chk["case"]
+    assert c["depth"] == 1000 and c["units"] == "millimeters" and cases.check_case(c)["ok"]
+    assert c["outputs"][2] == {"kind": "point", "at": [0.0, 10.0]}
+    b = tools.femm_build_case(_wires(), str(tmp_path))
+    assert b["ok"] and "modelir_results" in (tmp_path / "two_wires.py").read_text(encoding="utf-8")
+
+
+def test_magnet_and_return_coil():
+    c = modelir.to_case(_magnet())[0]
+    pm = next(m for m in c["materials"] if m["name"] == "pm")
+    assert math.isclose(pm["H_c"], 1 / MU0) and c["regions"][0]["magdir"] == 90 and math.isclose(c["depth"], 1)
+    w = _wires()
+    w["sources"][1].update(name="I1", direction=[0, 0, -1], n_turns=2)
+    c = modelir.to_case(w)[0]
+    assert len(c["circuits"]) == 1 and [r.get("turns") for r in c["regions"]] == [None, None, 1, -2]
+
+
+@pytest.mark.parametrize("change, text", [
+    (lambda r: r.update(formulation="solid_mechanics"), "not solved by FEMM"),
+    (lambda r: r.update(open_boundary={"method": "kelvin", "center": [0, 0, 0], "inner_radius": 0.3}), "open_boundary is not supported"),
+    (lambda r: r.update(couplings=[{"kind": "joule_heating", "source": "a", "target": "b"}]), "couplings is not supported"),
+    (lambda r: r.update(future_member=1), "future_member"),
+    (lambda r: r["geometry"].pop("planar_section"), "cannot import a mesh"),
+    (lambda r: r["geometry"].update(kelvin={}), "geometry.kelvin"),
+    (lambda r: r["geometry"].pop("depth_m"), "depth_m"),
+    (lambda r: r.update(length_unit="ft"), "length_unit"),
+    (lambda r: r["materials"].pop(), "has no material"),
+    (lambda r: r["materials"][0].update(sigma_alpha=0.004), "sigma_alpha"),
+    (lambda r: r["materials"][1].update(kind="nonlinear_BH", bh_curve="steel"), "only a name"),
+    (lambda r: r["boundary_conditions"][0].update(kind="infinity"), "infinity"),
+    (lambda r: r["boundary_conditions"][0].update(boundary="nowhere"), "not on any shape"),
+    (lambda r: r["sources"][0].update(direction=[1, 0, 0]), "direction"),
+    (lambda r: r["mesh"].update(element_order=2), "first-order"),
+    (lambda r: r["mesh"].update(symmetry_fraction=0.5), "symmetry_fraction"),
+    (lambda r: r["outputs"][1].update(point=[0, 10, 0]), "outside the drawn model"),
+    (lambda r: r["outputs"][0].update(kind="iron_loss"), "iron_loss"),
+    (lambda r: r["outputs"][0].update(kind="inductance", target="I1"), "only excitation"),
+    (lambda r: r["study"].update(kind="frequency", frequency=50), "study.kind"),
+])
+def test_what_cannot_be_represented_is_an_error(change, text):
+    r = _wires() | {"mesh": {}, "study": {}}
+    change(r)
+    assert text in _errors(r)
+    assert not tools.femm_check_case(r)["ok"]
+
+
+def test_harmonic_and_bh():
+    r = _wires() | {"formulation": "magnetodynamic_A", "study": {"kind": "frequency", "frequency": 50}}
+    r["materials"][1]["resistivity"] = 1 / 58e6
+    r["outputs"].pop(0)
+    c, warn = modelir.to_case(r)
+    assert c["frequency"] == 50 and any("peak" in w for w in warn)
+    assert math.isclose(next(m for m in c["materials"] if m["name"] == "wire1")["sigma_MS_per_m"], 58)
+    r = _wires() | {"study": {"nonlinear": True}}
+    r["materials"][1].update(kind="nonlinear_BH", property_tables=[{
+        "independent_quantity": "magnetic_field_strength", "dependent_quantity": "magnetic_flux_density",
+        "samples": [[0, 0], [100, 1.0], [1000, 1.5]]}])
+    assert modelir.to_case(r)[0]["materials"][1]["bh"] == [[0, 0], [1.0, 100], [1.5, 1000]]
+
+
+def test_usda_round_trip(tmp_path):
+    from radia_mcp.modelir import ModelIR
+    usd_io = pytest.importorskip("radia_mcp.modelir.usd_io")
+    path = tmp_path / "w.usda"
+    usd_io.write_model(path, ModelIR.from_dict(_wires()))
+    assert tools.femm_check_case(str(path))["case"] == tools.femm_check_case(_wires())["case"]
+
+
+def _solve(rec, tmp_path):
+    built = tools.femm_build_case(rec, str(tmp_path))
+    assert built["ok"], built
+    r = tools.femm_run_case(built["script"], confirm=True, timeout_seconds=300)
+    assert r["ok"], r
+    return {o["name"]: o["value"] for o in r["modelir_results"]}
+
+
+@LIVE
+def test_live_wire_force(tmp_path):
+    out = _solve(_wires(), tmp_path)
+    assert out["force_on_wire2"][0] == pytest.approx(-MU0 / (2 * math.pi * 0.02), rel=0.02)
+
+
+@LIVE
+def test_live_magnet_direction_and_field(tmp_path):
+    bx, by, _ = _solve(_magnet(), tmp_path)["B"]
+    assert by == pytest.approx(0.76, rel=0.02) and abs(bx) < 0.02
+
+
+@LIVE
+@pytest.mark.parametrize("args, name, ref", [
+    (("electrostatic", "eps_r", 2.0, ({"kind": "electric_potential", "value": 5}, {"kind": "ground"}),
+      [{"name": "q", "kind": "capacitance", "target": "inner"}, {"name": "p", "kind": "potential", "point": [0.015, 0, 0]}]),
+     "q", 2 * math.pi * EPS0 * 2 / math.log(2)),
+    (("electric_currents", "conductivity", 100.0, ({"kind": "electric_potential", "value": 5}, {"kind": "ground"}),
+      [{"name": "q", "kind": "resistance", "target": "inner"}, {"name": "p", "kind": "potential", "point": [0.015, 0, 0]}]),
+     "q", math.log(2) / (2 * math.pi * 100)),
+    (("electric_currents", "conductivity", 100.0, ({"kind": "terminal_current", "value": 5 * 2 * math.pi * 100 / math.log(2)}, {"kind": "ground"}),
+      [{"name": "q", "kind": "resistance", "target": "inner"}, {"name": "p", "kind": "potential", "point": [0.015, 0, 0]}]),
+     "q", math.log(2) / (2 * math.pi * 100)),
+    (("heat_transfer", "k_thermal", 3.0, ({"kind": "fixed_temperature", "value": 305}, {"kind": "fixed_temperature", "value": 300}),
+      [{"name": "q", "kind": "heat_rate", "target": "inner"}, {"name": "p", "kind": "temperature", "point": [0.015, 0, 0]}]),
+     "q", 5 * 2 * math.pi * 3 / math.log(2)),
+])
+def test_live_coax(args, name, ref, tmp_path):
+    out = _solve(_coax(*args), tmp_path)
+    offset = 300 if args[0] == "heat_transfer" else 0
+    assert abs(out[name]) == pytest.approx(ref, rel=0.01)
+    assert out["p"] - offset == pytest.approx(5 * math.log(20 / 15) / math.log(2), rel=0.01)
+
+
+@LIVE
+def test_live_convection(tmp_path):
+    h, k = 50.0, 3.0
+    out = _solve(_coax("heat_transfer", "k_thermal", k,
+                       ({"kind": "fixed_temperature", "value": 400}, {"kind": "convection", "value": 300, "convection_coefficient": h}),
+                       [{"name": "q", "kind": "heat_rate", "target": "inner"}]), tmp_path)
+    ref = 100 / (math.log(2) / (2 * math.pi * k) + 1 / (h * 2 * math.pi * 0.02))
+    assert abs(out["q"]) == pytest.approx(ref, rel=0.01)
+
+
+@LIVE
+def test_live_axisymmetric_solenoid_energy_and_inductance(tmp_path):
+    """L from flux must equal 2 W / I^2, which ties the depth, units and turns together."""
+    rec = {"name": "sol", "formulation": "magnetostatic_A", "length_unit": "mm",
+           "geometry": {"planar_section": {"space": "axisymmetric",
+               "shapes": [{"shape": "polygon", "points": [[0, -200], [0, 200]], "closed": False},
+                          {"shape": "arc", "start": [0, -200], "end": [0, 200], "angle": 180, "maxseg": 2, "boundary": "outer"},
+                          {"shape": "rect", "corners": [[10, -25], [12, 25]]}],
+               "regions": [{"domain": "air", "at": [5, 0], "mesh_size": 2}, {"domain": "coil", "at": [11, 0], "mesh_size": 0.5}]}},
+           "materials": [{"name": "air", "domain": "air"}, {"name": "cu", "domain": "coil", "kind": "linear"}],
+           "sources": [{"name": "I", "kind": "coil", "domain": "coil", "current": 2.0, "n_turns": 100}],
+           "boundary_conditions": [{"boundary": "outer", "kind": "magnetic_insulation"}],
+           "outputs": [{"name": "L", "kind": "inductance", "target": "I"}, {"name": "W", "kind": "energy"},
+                       {"name": "F", "kind": "force_maxwell", "target": "coil"}]}
+    out = _solve(rec, tmp_path)
+    # Long solenoid with the field falling linearly across the winding (r1 = 10, t = 2 mm),
+    # and Wheeler's end correction for the mean radius.
+    area = math.pi * (0.010**2 + 2 * 0.010 * 0.002 / 3 + 0.002**2 / 6)
+    assert out["L"] == pytest.approx(MU0 * 100**2 * area / (0.05 + 0.9 * 0.011), rel=0.02)
+    assert 2 * out["W"] / 4 == pytest.approx(out["L"], rel=0.005)
+    assert abs(out["F"][1]) < 0.02

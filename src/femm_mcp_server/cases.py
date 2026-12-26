@@ -335,8 +335,11 @@ def write_script(case: dict, out_dir: str) -> str:
           f"{I}result['elements'] = int(femm.{post}_numelements())",
           f"{I}outs = []"]
     L += output_lines(phys, case.get("outputs", []), I)
-    L += [f"{I}result['outputs'] = outs",
-          f"{I}femm.{post}_close(); femm.{pre}_close()",
+    L.append(f"{I}result['outputs'] = outs")
+    if case.get("modelir_outputs"):
+        L += [f"{I}from femm_mcp_server import modelir as _mir",
+              f"{I}result['modelir_results'] = _mir.results({case['modelir_outputs']!r}, outs, {phys!r})"]
+    L += [f"{I}femm.{post}_close(); femm.{pre}_close()",
           "    result['ok'] = True",
           "except Exception as exc:",
           "    result.update(error_id='femm_error', error=f'{type(exc).__name__}: {exc}', trace=traceback.format_exc()[-1500:])",

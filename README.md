@@ -22,8 +22,8 @@ It is not affiliated with FEMM. FEMM is not bundled; install it yourself.
 |---|---|
 | `femm_detect` | Finds the installed FEMM 5 build and binding without launching it; lists known defects of that build |
 | `femm_inspect` | Guide (read first), topics, pitfalls, pyfemm-qt API summary, FEMM 4.2 -> 5 changes, case schema, benchmarks |
-| `femm_check_case` | Checks a neutral case description before solving |
-| `femm_build_case` | Writes a runnable pyfemm-qt script from the case |
+| `femm_check_case` | Checks a neutral case description, or a ModelIR record with a drawn 2-D section, before solving |
+| `femm_build_case` | Writes a runnable pyfemm-qt script from the case or ModelIR record |
 | `femm_run_case` | Solves it with its own headless FEMM on a fresh port (needs `confirm=true`) |
 | `femm_read_results` | Point values, block integrals, circuit, conductor and air-gap results from a solved model |
 | `femm_check_contract` | Closed-form benchmarks: straight-wire field, coaxial capacitance and heat flow, skin effect, laminated core |

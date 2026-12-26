@@ -7,7 +7,7 @@ from typing import Any
 
 from mcp.types import ToolAnnotations
 
-from . import __version__, benchmarks, cases, femm5, guide
+from . import __version__, benchmarks, cases, femm5, guide, modelir
 from .runtime import mcp
 
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
@@ -17,11 +17,29 @@ MAX_QUERIES = 20
 _EXT_PHYSICS = {v["ext"]: k for k, v in cases.PHYSICS.items()}
 
 
-def _case(case: dict | str) -> dict:
+def _case(case: dict | str) -> tuple[dict, dict]:
+    """(case, extra check fields). A ModelIR record or .usda path is converted; ModelIRError lists what cannot be."""
+    if isinstance(case, str) and case.strip().lower().endswith(".usda"):
+        obj = modelir.read_usda(case.strip())
+    else:
+        try:
+            obj = cases.case_from_json(case)
+        except (json.JSONDecodeError, TypeError, ValueError) as exc:
+            raise ValueError(f"case is not a JSON object: {exc}") from exc
+    if not modelir.is_modelir(obj):
+        return obj, {}
+    converted, warnings = modelir.to_case(obj)
+    return converted, {"source": "ModelIR", "conversion_warnings": warnings}
+
+
+def _checked(case: dict | str) -> tuple[dict, dict]:
     try:
-        return cases.case_from_json(case)
-    except (json.JSONDecodeError, TypeError) as exc:
-        raise ValueError(f"case is not a JSON object: {exc}") from exc
+        c, extra = _case(case)
+    except modelir.ModelIRError as exc:
+        return {}, {"ok": False, "errors": exc.errors, "warnings": [], "source": "ModelIR"}
+    chk = cases.check_case(c, femm5.discover().get("version"))
+    chk["warnings"] = extra.pop("conversion_warnings", []) + chk["warnings"]
+    return c, chk | extra
 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=False, openWorldHint=True))
@@ -75,9 +93,11 @@ def _answer(q: dict[str, Any]) -> Any:
         return {"schema": cases.CASE_SCHEMA, "material_fields": cases.MATERIAL_FIELDS,
                 "boundary_kinds": cases.BOUNDARY_KINDS,
                 "example": benchmarks.BENCHMARKS["skin_effect"]()[0]}
+    if kind == "modelir":
+        return guide.modelir_help()
     if kind == "benchmarks":
         return benchmarks.listing()
-    raise ValueError(f"unknown kind {kind!r}; use guide, topics, topic, pitfalls, pyfemm, femm5_changes, case_schema or benchmarks")
+    raise ValueError(f"unknown kind {kind!r}; use guide, topics, topic, pitfalls, pyfemm, femm5_changes, case_schema, modelir or benchmarks")
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -86,7 +106,7 @@ def femm_inspect(queries: list[dict[str, Any]]) -> dict:
 
     Each query is {"kind": ...}: guide; topics; topic (name); pitfalls; pyfemm (API
     summary); femm5_changes (optional section); case_schema (with an example case);
-    benchmarks. At most 20 queries.
+    modelir (what a ModelIR record needs, with an example); benchmarks. At most 20 queries.
     """
     if not queries or len(queries) > MAX_QUERIES:
         raise ValueError(f"give 1 to {MAX_QUERIES} queries")
@@ -107,8 +127,13 @@ def femm_check_case(case: dict | str) -> dict:
     FEMM would merge, fractional turns on a FEMM build that truncates them, negative r
     in axisymmetric models) block the build; warnings
     (no boundary condition, coarse mesh against the skin depth) do not.
+
+    case is a case description, or a ModelIR record (a dictionary, JSON, or the path of a
+    .usda layer) with a drawn 2-D section: see femm_inspect {"kind": "modelir"}. ModelIR
+    content FEMM cannot represent is an error; the converted case is returned.
     """
-    return cases.check_case(_case(case), femm5.discover().get("version"))
+    c, chk = _checked(case)
+    return chk | {"case": c} if chk["ok"] and chk.get("source") else chk
 
 
 @mcp.tool(annotations=WRITES)
@@ -116,10 +141,10 @@ def femm_build_case(case: dict | str, out_dir: str) -> dict:
     """Write a runnable pyfemm-qt script <out_dir>/<name>.py for a case description.
 
     The script builds the model, saves <name>.fem/.fee/.feh/.fec in out_dir, solves it
-    and prints the requested outputs as JSON. Run it with femm_run_case.
+    and prints the requested outputs as JSON. Run it with femm_run_case. case may also be a
+    ModelIR record or .usda path; the run then adds modelir_results, named and in SI units.
     """
-    c = _case(case)
-    chk = cases.check_case(c, femm5.discover().get("version"))
+    c, chk = _checked(case)
     if not chk["ok"]:
         return femm5.fail("case_invalid", "the case has errors", **chk)
     out = Path(out_dir).expanduser().resolve()
