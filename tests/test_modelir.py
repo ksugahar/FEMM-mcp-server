@@ -263,3 +263,10 @@ def test_live_model_file_gives_the_same_result(make, tmp_path):
     second = _solve(back, tmp_path / "b")
     for k, v in first.items():
         assert second[k] == pytest.approx(v, rel=1e-9, abs=1e-9)
+
+
+@LIVE
+def test_live_electrostatic_energy(tmp_path):
+    rec = _coax("electrostatic", "eps_r", 2.0, ({"kind": "electric_potential", "value": 5}, {"kind": "ground"}),
+                [{"name": "W", "kind": "energy"}])
+    assert _solve(rec, tmp_path)["W"] == pytest.approx(math.pi * EPS0 * 2 * 25 / math.log(2), rel=0.01)

@@ -533,7 +533,8 @@ def results(named: list[dict], outs: list[dict], phys: str) -> list[dict]:
             v = [num(p["value"]) for p in part]
             value = [0.0, v[0], 0.0] if n["axi"] else [v[0], v[1], 0.0]
         elif kind in ("energy", "torque") or (kind == "heat_rate" and phys == "magnetics"):
-            value = num(part[0]["value"])
+            v = part[0]["value"]
+            value = num(v[0] if isinstance(v, list) else v)  # eo_blockintegral returns two numbers
         elif phys == "magnetics":
             i, volt, flux = (num(x) for x in part[0]["current_voltage_flux"])
             value = {"flux": lambda: flux, "inductance": lambda: flux / i, "resistance": lambda: (volt / i).real}[kind]()
