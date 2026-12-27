@@ -91,6 +91,8 @@ def lift(path: str | Path, name: str = "") -> dict:
     pts = [[float(v) for v in row[:2]] for row in tab.get("Points", [])]
     if any(int(row[2]) for row in tab.get("Points", [])):
         err.append("point properties are not supported")
+    if not mag and any(int(row[4]) for row in tab.get("Points", []) if len(row) > 4):
+        err.append("conductors on points are not supported")
     bdry, conds = props.get("Bdry", []), props.get("Conductor", [])
     bcs: dict[str, dict] = {}
     applied: dict[str, list[float]] = {}
@@ -115,6 +117,8 @@ def lift(path: str | Path, name: str = "") -> dict:
                 err.append(f"boundary {n!r} has type {p['BdryType']:g}; only prescribed potentials are supported")
             elif mag and value[0]:
                 err.append(f"boundary {n!r} prescribes a nonzero constant vector potential")
+            elif mag and any(value) and p.get("Phi"):
+                err.append(f"boundary {n!r} prescribes a vector potential with a phase angle")
             elif mag:
                 bcs[n] = {"boundary": n, "kind": "magnetic_insulation"}
                 if any(value):
@@ -146,6 +150,9 @@ def lift(path: str | Path, name: str = "") -> dict:
             regions.append({"domain": None, "at": at})
             continue
         p = blocks[int(r[2]) - 1]
+        flag = 8 if mag else 5
+        if len(r) > flag and int(r[flag]):
+            err.append(f"the {p['BlockName']!r} label at {at} is marked as external region or default material")
         dom = f"{re.sub(r'[^A-Za-z0-9_-]', '_', p['BlockName'])}_{k + 1}"
         regions.append({"domain": dom, "at": at} | ({"mesh_size": size} if size > 0 else {}))
         if not mag:
@@ -155,6 +162,8 @@ def lift(path: str | Path, name: str = "") -> dict:
             continue
         if any(p.get(x) for x in ("d_lam", "Phi_h", "Phi_hx", "Phi_hy", "LamType", "NStrands", "J_im")):
             err.append(f"material {p['BlockName']!r} has laminations, hysteresis angle, strands or a complex current density")
+        if p.get("LamFill", 1) != 1:
+            err.append(f"material {p['BlockName']!r} has fill factor {p['LamFill']:g}")
         bh = p.get("BHPoints") or []
         if p["Mu_x"] != p["Mu_y"] and not bh:
             err.append(f"material {p['BlockName']!r} is anisotropic")

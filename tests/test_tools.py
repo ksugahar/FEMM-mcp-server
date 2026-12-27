@@ -1,5 +1,9 @@
 import asyncio
 import copy
+import os
+import sys
+
+import pytest
 
 from femm_mcp_server import benchmarks, cases, femm5, tools
 from femm_mcp_server.runtime import mcp
@@ -157,3 +161,51 @@ def test_worker_result_and_leftovers():
     assert r["ok"]
     if sys.platform == "win32":
         assert r["pid"] in r["removed_pids"]
+
+
+def test_worker_result_is_not_held_up_by_an_orphan():
+    """An orphan that keeps the worker's stdout open must not delay the result."""
+    import time
+    code = ("import subprocess, sys, json\n"
+            "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            "sys.stdout.write('@@FEMM_MCP_JSON@@' + json.dumps({'ok': True}) + '\\n')\n")
+    t0 = time.monotonic()
+    assert femm5.run_worker(code, timeout=30)["ok"]
+    assert time.monotonic() - t0 < 20
+
+
+@pytest.mark.skipif(os.name != "nt", reason="job objects")
+def test_failed_start_leaves_no_handle(tmp_path):
+    import ctypes
+
+    def count():
+        n = ctypes.c_ulong()
+        ctypes.windll.kernel32.GetProcessHandleCount(ctypes.c_void_p(-1), ctypes.byref(n))
+        return n.value
+
+    def start():
+        with pytest.raises(OSError):
+            femm5._OwnedTree([sys.executable, "-c", ""], cwd=str(tmp_path / "missing"))
+
+    start()
+    before = count()
+    for _ in range(20):
+        start()
+    assert count() - before < 10
+
+
+@pytest.mark.skipif(os.name != "nt", reason="job objects")
+def test_tree_ends_when_its_owner_dies():
+    import subprocess
+    import time
+    owner = ("import os, sys\nfrom femm_mcp_server import femm5\n"
+             "t = femm5._OwnedTree([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+             "print(t.proc.pid, flush=True)\nos._exit(1)\n")
+    env = dict(os.environ, PYTHONPATH=os.path.dirname(os.path.dirname(femm5.__file__)))
+    pid = int(subprocess.run([sys.executable, "-c", owner], stdout=subprocess.PIPE, text=True, env=env, timeout=30).stdout)
+    for _ in range(50):
+        listed = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], stdout=subprocess.PIPE, text=True, errors="replace").stdout
+        if str(pid) not in listed:
+            return
+        time.sleep(0.1)
+    raise AssertionError("the child outlived its owner")

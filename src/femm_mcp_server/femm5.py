@@ -16,6 +16,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -242,7 +243,9 @@ class _OwnedTree:
     """A child process and everything it starts, and nothing else.
 
     On Windows the child starts suspended inside a job object, so engines and solvers belong
-    to the job from their first instruction. Elsewhere it leads its own process group.
+    to the job from their first instruction, and Windows ends the job if this process dies.
+    Elsewhere it leads its own process group; a descendant that starts a session of its own
+    leaves that group and is not removed.
     """
 
     def __init__(self, argv: list[str], **kw: Any):
@@ -258,21 +261,50 @@ class _OwnedTree:
         k.AssignProcessToJobObject.argtypes = [w.HANDLE, w.HANDLE]
         k.QueryInformationJobObject.argtypes = [w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD, ctypes.c_void_p]
         k.TerminateJobObject.argtypes = [w.HANDLE, w.UINT]
+        k.SetInformationJobObject.argtypes = [w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD]
         k.CloseHandle.argtypes = [w.HANDLE]
         nt = ctypes.WinDLL("ntdll")
         nt.NtResumeProcess.argtypes = [w.HANDLE]
+        nt.NtResumeProcess.restype = ctypes.c_long
+
+        class Limits(ctypes.Structure):       # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+            _fields_ = [("times", ctypes.c_int64 * 2), ("flags", w.DWORD), ("sizes", ctypes.c_size_t * 2), ("active", w.DWORD),
+                        ("affinity", ctypes.c_size_t), ("classes", w.DWORD * 2), ("io", ctypes.c_uint64 * 6),
+                        ("memory", ctypes.c_size_t * 4)]
+
         self._job = k.CreateJobObjectW(None, None)
         if not self._job:
             raise ctypes.WinError(ctypes.get_last_error())
-        suspended = 0x4
-        self.proc = subprocess.Popen(argv, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP | suspended, **kw)
-        handle = int(self.proc._handle)
-        if not k.AssignProcessToJobObject(self._job, handle):
-            error = ctypes.WinError(ctypes.get_last_error())
-            self.proc.kill()
+        suspended, kill_on_close, extended_limits = 0x4, 0x2000, 9
+        self.proc = None
+        try:
+            limits = Limits(flags=kill_on_close)
+            if not k.SetInformationJobObject(self._job, extended_limits, ctypes.byref(limits), ctypes.sizeof(limits)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            self.proc = subprocess.Popen(argv, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP | suspended, **kw)
+            handle = int(self.proc._handle)
+            if not k.AssignProcessToJobObject(self._job, handle):
+                raise ctypes.WinError(ctypes.get_last_error())
+            if nt.NtResumeProcess(handle) < 0:
+                raise OSError("the worker process could not be resumed")
+        except BaseException:
+            if self.proc is not None:
+                self.proc.kill()
+                self.proc.wait()
             k.CloseHandle(self._job)
-            raise error
-        nt.NtResumeProcess(handle)
+            raise
+
+    def wait(self, timeout: float) -> None:
+        """Wait for the child itself; TimeoutExpired as in subprocess."""
+        if os.name == "nt" or not hasattr(os, "waitid"):
+            self.proc.wait(timeout)
+            return
+        # Leave the exit status in place: the process group id cannot be reused before end() has signalled it.
+        limit = time.monotonic() + timeout
+        while os.waitid(os.P_PID, self.proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is None:
+            if time.monotonic() > limit:
+                raise subprocess.TimeoutExpired(self.proc.args, timeout)
+            time.sleep(0.05)
 
     def pids(self) -> list[int]:
         """Live processes of the tree (Windows only)."""
@@ -300,10 +332,12 @@ class _OwnedTree:
                 os.killpg(self.proc.pid, signal.SIGKILL)
             except (ProcessLookupError, PermissionError):
                 pass
+            self.proc.wait(10)
             return []
         left = self.pids()
         self._k.TerminateJobObject(self._job, 1)
-        self._k.CloseHandle(self._job)
+        self._k.CloseHandle(self._job)        # ends the job as well, should the call above have failed
+        self.proc.wait(10)
         return left
 
 
@@ -323,19 +357,21 @@ def run_worker(code: str, timeout: float, cwd: str | None = None) -> dict:
     timed_out = False
     leftover: list[int] = []
     try:
-        tree = _OwnedTree([sys.executable, "-B", script], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", cwd=cwd, env=env)
-        proc = tree.proc
-        try:
-            out, err = proc.communicate(timeout=timeout)
-            leftover = tree.end()
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            leftover = tree.end()
-            out, err = proc.communicate()
-        except BaseException:
-            tree.end()
-            raise
+        # Files, not pipes: a process that outlives the worker cannot block the reading.
+        with tempfile.TemporaryFile() as so, tempfile.TemporaryFile() as se:
+            tree = _OwnedTree([sys.executable, "-B", script], stdin=subprocess.DEVNULL, stdout=so, stderr=se, cwd=cwd, env=env)
+            proc = tree.proc
+            try:
+                tree.wait(timeout)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+            finally:
+                leftover = tree.end()
+            texts = []
+            for fh in (so, se):
+                fh.seek(0)
+                texts.append(fh.read().decode("utf-8", "replace").replace("\r\n", "\n"))
+            out, err = texts
     finally:
         os.unlink(script)
     if timed_out:

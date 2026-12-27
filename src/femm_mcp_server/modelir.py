@@ -146,7 +146,7 @@ def to_case(record: dict) -> tuple[dict, list[str]]:
     harmonic = ir["formulation"] == "magnetodynamic_A" or (phys == "current" and st["kind"] == "frequency")
     if st["kind"] != ("frequency" if harmonic else "stationary"):
         err.append(f"study.kind {st['kind']!r} does not fit formulation {ir['formulation']!r} in FEMM")
-    if harmonic != bool(_number(st["frequency"]) and st["frequency"] > 0):
+    if not _number(st["frequency"]) or (st["frequency"] <= 0 if harmonic else st["frequency"] != 0):
         err.append("study.frequency must be positive for a frequency study and 0 for a stationary one")
     amplitude = st.get("phasor_amplitude")          # newer ModelIR versions only
     if amplitude not in (None, "peak"):
@@ -297,6 +297,9 @@ def to_case(record: dict) -> tuple[dict, list[str]]:
     for o in ir["outputs"]:
         err += [f"output {o['name']!r}: {e}" for e in _output(o, phys, axi, scale, box, domains, targets, circuits, conductors, mats,
                                                               harmonic, raw, named, default)]
+    if any(isinstance(f, (list, tuple)) and any(f) for f in applied.values()):
+        err += [f"output {o['name']!r}: {o['kind']} cannot be separated from applied_field_T; ask for flux"
+                for o in ir["outputs"] if phys == "magnetics" and o["kind"] in ("inductance", "resistance")]
     if ms["symmetry_fraction"] != 1 and any(n["kind"] not in _POINT_OUTPUTS[phys] for n in named):
         err.append("mesh.symmetry_fraction other than 1 is supported for point outputs only")
     if len({n["name"] for n in named}) != len(named):
@@ -425,16 +428,26 @@ def _bh(m: dict, err: list) -> list:
 
 
 def _box(shapes: list[dict]) -> tuple[float, float, float, float] | None:
-    from .cases import _arc_mid, _segments
+    """Bounding box of the drawing, slightly enlarged so that a point on its edge counts as inside."""
+    from .cases import _arc_centre, _segments
 
     pts: list = []
     try:
         for s in shapes:
             for p, q, kind, ang in _segments(s):
-                pts += [p, q] + ([_arc_mid(p, q, ang)] if kind == "arc" else [])
+                pts += [p, q]
+                if kind == "arc":
+                    cx, cy = _arc_centre(p, q, ang)
+                    r, a0 = math.hypot(p[0] - cx, p[1] - cy), math.degrees(math.atan2(p[1] - cy, p[0] - cx))
+                    pts += [(cx + r * x, cy + r * y) for k, (x, y) in enumerate(((1, 0), (0, 1), (-1, 0), (0, -1)))
+                            if (90 * k - a0) % 360 <= ang]
     except (KeyError, ValueError, TypeError, ZeroDivisionError):
         return None           # check_case reports the bad shape
-    return (min(p[0] for p in pts), min(p[1] for p in pts), max(p[0] for p in pts), max(p[1] for p in pts)) if pts else None
+    if not pts:
+        return None
+    x0, y0, x1, y1 = min(p[0] for p in pts), min(p[1] for p in pts), max(p[0] for p in pts), max(p[1] for p in pts)
+    e = 1e-9 * max(x1 - x0, y1 - y0)
+    return x0 - e, y0 - e, x1 + e, y1 + e
 
 
 def _output(o: dict, phys: str, axi: bool, scale: float, box: Any, domains: dict, targets: dict, circuits: dict,

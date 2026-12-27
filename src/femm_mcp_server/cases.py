@@ -78,8 +78,8 @@ def _segments(shape: dict) -> list[tuple[tuple[float, float], tuple[float, float
     raise ValueError(f"unknown shape {s!r}")
 
 
-def _arc_mid(p, q, angle):
-    """Point on the arc from p to q turning counter-clockwise by angle degrees."""
+def _arc_centre(p, q, angle):
+    """Centre of the arc from p to q turning counter-clockwise by angle degrees."""
     (x1, y1), (x2, y2) = p, q
     th = math.radians(angle)
     d = math.hypot(x2 - x1, y2 - y1)
@@ -88,8 +88,15 @@ def _arc_mid(p, q, angle):
     h = math.sqrt(max(r * r - (d / 2) ** 2, 0.0))
     ux, uy = -(y2 - y1) / d, (x2 - x1) / d          # left normal of p->q
     sign = 1 if angle <= 180 else -1
-    cx, cy = mx + sign * h * ux, my + sign * h * uy
-    a0 = math.atan2(y1 - cy, x1 - cx) + th / 2
+    return mx + sign * h * ux, my + sign * h * uy
+
+
+def _arc_mid(p, q, angle):
+    """Middle point of the arc from p to q turning counter-clockwise by angle degrees."""
+    (x1, y1) = p
+    cx, cy = _arc_centre(p, q, angle)
+    r = math.hypot(q[0] - x1, q[1] - y1) / (2 * math.sin(math.radians(angle) / 2))
+    a0 = math.atan2(y1 - cy, x1 - cx) + math.radians(angle) / 2
     return (cx + r * math.cos(a0), cy + r * math.sin(a0))
 
 

@@ -4,7 +4,7 @@ import os
 
 import pytest
 
-from femm_mcp_server import cases, femm5, modelir, tools
+from femm_mcp_server import cases, femm5, modelir, modelir_lift, tools
 from femm_mcp_server.guide import MODELIR_EXAMPLE
 
 LIVE = pytest.mark.skipif(not femm5.discover().get("headless_exe") or os.environ.get("FEMM_MCP_LIVE_TESTS") != "1",
@@ -240,6 +240,148 @@ def test_lift_names_what_it_cannot_say(tmp_path):
                  "[NumSegments] = 1\n0\t1\t-1\t1\t0\t0\n", encoding="utf-8")
     a = tools.femm_inspect([{"kind": "modelir_from_file", "path": str(p)}])["answers"][0]
     assert not a["ok"] and "'p'" in a["error"]
+
+
+DISK_FEM = """[Format]      =  4.0
+[Frequency]   =  50
+[Precision]   =  1e-08
+[MinAngle]    =  30
+[Depth]       =  1
+[LengthUnits] =  millimeters
+[ProblemType] =  planar
+[Coordinates] =  cartesian
+[PrevSoln]    = ""
+[Comment]     =  ""
+[PointProps]   = 0
+[BdryProps]   = 1
+  <BeginBdry>
+    <BdryName> = "out"
+    <BdryType> = 0
+    <A_0> = 0
+    <A_1> = -0.001
+    <A_2> = 0
+    <Phi> = 0
+  <EndBdry>
+[BlockProps]  = 1
+  <BeginBlock>
+    <BlockName> = "iron"
+    <Mu_x> = 100
+    <Mu_y> = 100
+    <H_c> = 0
+    <H_cAngle> = 0
+    <J_re> = 0
+    <J_im> = 0
+    <Sigma> = 0
+    <d_lam> = 0
+    <Phi_h> = 0
+    <Phi_hx> = 0
+    <Phi_hy> = 0
+    <LamType> = 0
+    <LamFill> = 1
+    <NStrands> = 0
+    <WireD> = 0
+    <BHPoints> = 0
+  <EndBlock>
+[CircuitProps]  = 0
+[NumPoints] = 2
+-1	0	0	0
+1	0	0	0
+[NumSegments] = 0
+[NumArcSegments] = 2
+0	1	180	5	1	0	0	5
+1	0	180	5	1	0	0	5
+[NumHoles] = 0
+[NumBlockLabels] = 1
+0	0	1	0.2	0	0	0	1	0
+"""
+
+DISK_FEE = """[Format]      =  1.0
+[Precision]   =  1e-08
+[MinAngle]    =  30
+[Depth]       =  1
+[LengthUnits] =  millimeters
+[ProblemType] =  planar
+[Coordinates] =  cartesian
+[Comment]     =  ""
+[PointProps]   = 0
+[BdryProps]   = 0
+[BlockProps]  = 1
+  <BeginBlock>
+    <BlockName> = "air"
+    <ex> = 1
+    <ey> = 1
+    <qv> = 0
+  <EndBlock>
+[ConductorProps]  = 2
+  <BeginConductor>
+    <ConductorName> = "c5"
+    <Vc> = 5
+    <qc> = 0
+    <ConductorType> = 1
+  <EndConductor>
+  <BeginConductor>
+    <ConductorName> = "gnd"
+    <Vc> = 0
+    <qc> = 0
+    <ConductorType> = 1
+  <EndConductor>
+[NumPoints] = 3
+-1	0	0	0	0
+1	0	0	0	0
+0	0	0	0	0
+[NumSegments] = 0
+[NumArcSegments] = 2
+0	1	180	5	0	0	0	2
+1	0	180	5	0	0	0	2
+[NumHoles] = 0
+[NumBlockLabels] = 1
+0.3	0.3	1	0.2	0	0
+"""
+
+
+@pytest.mark.parametrize("text, suffix, old, new, message", [
+    (DISK_FEM, ".fem", "<Phi> = 0", "<Phi> = 90", "phase angle"),
+    (DISK_FEM, ".fem", "<LamFill> = 1", "<LamFill> = 0.5", "fill factor"),
+    (DISK_FEM, ".fem", "0\t0\t1\t0.2\t0\t0\t0\t1\t0", "0\t0\t1\t0.2\t0\t0\t0\t1\t1", "external region"),
+    (DISK_FEM, ".fem", "0\t0\t1\t0.2\t0\t0\t0\t1\t0", "0\t0\t1\t0.2\t0\t0\t0\t1\t2", "default material"),
+    (DISK_FEE, ".fee", "0.3\t0.3\t1\t0.2\t0\t0", "0.3\t0.3\t1\t0.2\t0\t1", "external region"),
+    (DISK_FEE, ".fee", "0\t0\t0\t0\t0\n[NumSeg", "0\t0\t0\t0\t1\n[NumSeg", "conductors on points"),
+])
+def test_lift_refuses_what_would_be_lost(text, suffix, old, new, message, tmp_path):
+    p = tmp_path / ("m" + suffix)
+    p.write_text(text, encoding="utf-8")
+    assert modelir_lift.lift(p)["materials"]
+    assert text.count(old) == 1
+    p.write_text(text.replace(old, new), encoding="utf-8")
+    with pytest.raises(modelir.ModelIRError, match=message):
+        modelir_lift.lift(p)
+
+
+def test_inductance_needs_no_applied_field():
+    r = _wires()
+    r["sources"][1].update(name="I1", direction=[0, 0, -1])
+    r["outputs"] = [{"name": "L", "kind": "inductance", "target": "I1"}]
+    r["geometry"]["applied_field_T"] = {"outer": [0, 0, 0]}
+    modelir.to_case(r)
+    r["geometry"]["applied_field_T"] = {"outer": [0, 1, 0]}
+    assert "applied_field_T" in _errors(r)
+    r["outputs"][0]["kind"] = "flux"
+    modelir.to_case(r)
+
+
+@pytest.mark.parametrize("frequency", [-60, "60", float("nan")])
+def test_stationary_frequency_is_exactly_zero(frequency):
+    assert "study.frequency" in _errors(_wires() | {"study": {"kind": "stationary", "frequency": frequency}})
+
+
+@pytest.mark.parametrize("starts, angle", [((30, 150, 270), 120), ((0, 180), 180), ((100,), 270)])
+def test_box_covers_every_arc(starts, angle):
+    def at(a):
+        return [3 + math.cos(math.radians(a)), 2 + math.sin(math.radians(a))]
+    x0, y0, x1, y1 = modelir._box([{"shape": "arc", "start": at(a), "end": at(a + angle), "angle": angle, "maxseg": 2} for a in starts])
+    sampled = [at(a + angle * k / 1000) for a in starts for k in range(1001)]
+    assert x0 == pytest.approx(min(p[0] for p in sampled), abs=1e-5) and x1 == pytest.approx(max(p[0] for p in sampled), abs=1e-5)
+    assert y0 == pytest.approx(min(p[1] for p in sampled), abs=1e-5) and y1 == pytest.approx(max(p[1] for p in sampled), abs=1e-5)
 
 
 @LIVE
