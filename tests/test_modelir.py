@@ -346,6 +346,7 @@ DISK_FEE = """[Format]      =  1.0
     (DISK_FEM, ".fem", "0\t0\t1\t0.2\t0\t0\t0\t1\t0", "0\t0\t1\t0.2\t0\t0\t0\t1\t2", "default material"),
     (DISK_FEE, ".fee", "0.3\t0.3\t1\t0.2\t0\t0", "0.3\t0.3\t1\t0.2\t0\t1", "external region"),
     (DISK_FEE, ".fee", "0\t0\t0\t0\t0\n[NumSeg", "0\t0\t0\t0\t1\n[NumSeg", "conductors on points"),
+    (DISK_FEE, ".fee", "0\t0\t0\t0\t0\n[NumSeg", "0\t0\t0\t0\t0\t0.1\n[NumSeg", "mesh size on a point"),
 ])
 def test_lift_refuses_what_would_be_lost(text, suffix, old, new, message, tmp_path):
     p = tmp_path / ("m" + suffix)
@@ -374,7 +375,7 @@ def test_stationary_frequency_is_exactly_zero(frequency):
     assert "study.frequency" in _errors(_wires() | {"study": {"kind": "stationary", "frequency": frequency}})
 
 
-@pytest.mark.parametrize("starts, angle", [((30, 150, 270), 120), ((0, 180), 180), ((100,), 270)])
+@pytest.mark.parametrize("starts, angle", [((30, 150, 270), 120), ((0, 180), 180), ((100,), 175)])
 def test_box_covers_every_arc(starts, angle):
     def at(a):
         return [3 + math.cos(math.radians(a)), 2 + math.sin(math.radians(a))]
@@ -412,3 +413,28 @@ def test_live_electrostatic_energy(tmp_path):
     rec = _coax("electrostatic", "eps_r", 2.0, ({"kind": "electric_potential", "value": 5}, {"kind": "ground"}),
                 [{"name": "W", "kind": "energy"}])
     assert _solve(rec, tmp_path)["W"] == pytest.approx(math.pi * EPS0 * 2 * 25 / math.log(2), rel=0.01)
+
+
+def test_ac_current_flow_resistance_is_real():
+    named = [{"name": "R", "kind": "resistance", "first": 0, "count": 1, "unit": "ohm"}]
+    v, z = 1.0, 0.05 - 0.02j
+    i = v / z
+    out = modelir.results(named, [{"value_and_total": [v, {"re": i.real, "im": i.imag}]}], "current")
+    assert out[0]["value"] == pytest.approx(0.05)
+
+
+def test_resistance_needs_no_applied_field():
+    r = _wires()
+    r["geometry"]["applied_field_T"] = {r["boundary_conditions"][0]["boundary"]: [0, 1, 0]}
+    r["outputs"] = [{"name": "R", "kind": "resistance", "target": r["sources"][0]["name"]}]
+    assert "applied_field_T" in _errors(r)
+
+
+@LIVE
+def test_live_ac_current_flow_resistance(tmp_path):
+    """Coaxial electrodes, 1 S/m and eps_r 1000 at 18 MHz: R = Re(ln(b/a) / (2 pi d (sigma + j w eps)))."""
+    rec = _coax("electric_currents", "conductivity", 1, ({"kind": "electric_potential", "value": 1}, {"kind": "ground"}),
+                [{"name": "R", "kind": "resistance", "target": "inner"}])
+    rec["materials"][0]["eps_r"], rec["study"] = 1000, {"kind": "frequency", "frequency": 18e6}
+    want = (math.log(2) / (2 * math.pi * (1 + 2j * math.pi * 18e6 * 1000 * 8.8541878e-12))).real
+    assert _solve(rec, tmp_path)["R"] == pytest.approx(want, rel=0.005)

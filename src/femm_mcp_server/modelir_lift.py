@@ -91,6 +91,9 @@ def lift(path: str | Path, name: str = "") -> dict:
     pts = [[float(v) for v in row[:2]] for row in tab.get("Points", [])]
     if any(int(row[2]) for row in tab.get("Points", [])):
         err.append("point properties are not supported")
+    size = 4 if mag else 5
+    if any(float(row[size]) > 0 for row in tab.get("Points", []) if len(row) > size and row[size].strip()):
+        err.append("a mesh size on a point is not supported")
     if not mag and any(int(row[4]) for row in tab.get("Points", []) if len(row) > 4):
         err.append("conductors on points are not supported")
     bdry, conds = props.get("Bdry", []), props.get("Conductor", [])
@@ -204,6 +207,10 @@ def lift(path: str | Path, name: str = "") -> dict:
     if err:
         raise ModelIRError(list(dict.fromkeys(err)))
     geometry: dict = {"planar_section": {"space": "axisymmetric" if axi else "planar", "shapes": shapes, "regions": regions}}
+    if head.get("MinAngle", 30) != 30:
+        geometry["planar_section"]["min_angle"] = head["MinAngle"]
+    if not head.get("DoSmartMesh", 1):
+        geometry["planar_section"]["smart_mesh"] = False
     if not axi:
         geometry["depth_m"] = head["Depth"] * scale
     if radial:

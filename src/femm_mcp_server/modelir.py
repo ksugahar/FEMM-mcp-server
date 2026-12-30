@@ -27,13 +27,16 @@ SECTION_SCHEMA = {
                   "boundary (label used by boundary_conditions), maxseg (deg, arcs)}] in length_unit",
         "regions": "[{domain: name used by materials and sources, or null for a hole; at: [x, y] inside it; "
                    "mesh_size (optional)}] in length_unit",
+        "min_angle": "optional, mesh minimum angle in degrees (default 30)",
+        "smart_mesh": "optional, false switches off FEMM's refinement near corners (default true)",
     },
     "geometry.radial_magnetization": "optional, planar: {domain: {sign: 1 outward | -1 inward, origin_m: [0, 0, 0]}} "
                                      "in place of magnetization_dir",
     "geometry.applied_field_T": "optional, planar magnetics: {boundary label: [Bx, By, 0]}, the uniform outside field held on a "
                                 "magnetic_insulation boundary (peak value in a frequency study)",
     "geometry.region_groups": "optional: {group: [domains]}, a name for several domains used as an output target",
-    "outputs": "point and points are [x, y, 0] or [r, z, 0] in metres",
+    "outputs": "point and points are [x, y, 0] or [r, z, 0] in metres; resistance is the real part of voltage / current, "
+               "also in a frequency study",
 }
 _SHAPE_KEYS = {"polygon": {"points", "closed"}, "circle": {"center", "radius"}, "rect": {"corners"},
                "arc": {"start", "end", "angle"}}
@@ -116,7 +119,7 @@ def to_case(record: dict) -> tuple[dict, list[str]]:
     if not isinstance(sec, dict):
         raise ModelIRError(err + ["geometry.planar_section is missing: FEMM meshes drawn curves and cannot import a mesh"])
     err += [f"geometry.{k} is not supported" for k in sorted(set(geo) - {"planar_section", "depth_m", "radial_magnetization", "region_groups", "applied_field_T"})]
-    err += [f"planar_section.{k} is unknown" for k in sorted(set(sec) - {"space", "shapes", "regions"})]
+    err += [f"planar_section.{k} is unknown" for k in sorted(set(sec) - {"space", "shapes", "regions", "min_angle", "smart_mesh"})]
     space = sec.get("space")
     if space not in ("planar", "axisymmetric"):
         err.append("planar_section.space must be planar or axisymmetric")
@@ -311,6 +314,7 @@ def to_case(record: dict) -> tuple[dict, list[str]]:
             "frequency": st["frequency"] if harmonic else 0,
             "materials": [{"name": d, **m} for d, m in mats.items()], "geometry": shapes, "regions": regions,
             "boundaries": bounds, "outputs": raw, "modelir_outputs": named}
+    case.update({k: sec[k] for k in ("min_angle", "smart_mesh") if k in sec})
     if not axi:
         case["depth"] = depth / scale
     if circuits:
@@ -429,23 +433,15 @@ def _bh(m: dict, err: list) -> list:
 
 def _box(shapes: list[dict]) -> tuple[float, float, float, float] | None:
     """Bounding box of the drawing, slightly enlarged so that a point on its edge counts as inside."""
-    from .cases import _arc_centre, _segments
+    from .cases import _segments, bounds_of
 
-    pts: list = []
     try:
-        for s in shapes:
-            for p, q, kind, ang in _segments(s):
-                pts += [p, q]
-                if kind == "arc":
-                    cx, cy = _arc_centre(p, q, ang)
-                    r, a0 = math.hypot(p[0] - cx, p[1] - cy), math.degrees(math.atan2(p[1] - cy, p[0] - cx))
-                    pts += [(cx + r * x, cy + r * y) for k, (x, y) in enumerate(((1, 0), (0, 1), (-1, 0), (0, -1)))
-                            if (90 * k - a0) % 360 <= ang]
+        edges = [e for s in shapes for e in _segments(s)]
+        if not edges:
+            return None
+        x0, y0, x1, y1 = bounds_of(edges)
     except (KeyError, ValueError, TypeError, ZeroDivisionError):
         return None           # check_case reports the bad shape
-    if not pts:
-        return None
-    x0, y0, x1, y1 = min(p[0] for p in pts), min(p[1] for p in pts), max(p[0] for p in pts), max(p[1] for p in pts)
     e = 1e-9 * max(x1 - x0, y1 - y0)
     return x0 - e, y0 - e, x1 + e, y1 + e
 
@@ -553,6 +549,6 @@ def results(named: list[dict], outs: list[dict], phys: str) -> list[dict]:
             value = {"flux": lambda: flux, "inductance": lambda: flux / i, "resistance": lambda: (volt / i).real}[kind]()
         else:
             v, total = (num(x) for x in part[0]["value_and_total"])
-            value = {"capacitance": lambda: total / v, "resistance": lambda: v / total, "heat_rate": lambda: total}[kind]()
+            value = {"capacitance": lambda: total / v, "resistance": lambda: complex(v / total).real, "heat_rate": lambda: total}[kind]()
         done.append({"name": n["name"], "kind": kind, "value": enc(value), "unit": n["unit"]})
     return done

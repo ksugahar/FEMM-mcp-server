@@ -1,5 +1,6 @@
 """Nothing lab-private may reach the public package, its docs or its tool output."""
 import re
+import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -9,13 +10,19 @@ FORBIDDEN = re.compile(
     re.IGNORECASE)
 
 # The one public dependency that may be named.
-ALLOWED = re.compile(r"radia-mcp\[modelir\]")
+ALLOWED = re.compile(r"radia-mcp\[modelir\]|\bradia_mcp\.modelir\b")
 
 
 def _files():
-    for p in [ROOT / "README.md", ROOT / "pyproject.toml", *ROOT.joinpath("docs").rglob("*"),
-              *ROOT.joinpath("src").rglob("*")]:
-        if p.is_file() and p.suffix in {".py", ".md", ".json", ".toml", ".txt"} and "__pycache__" not in p.parts:
+    """Every file of the repository, or of an unpacked source archive, except this one."""
+    try:
+        names = subprocess.run(["git", "-c", "safe.directory=*", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+                               cwd=ROOT, capture_output=True, check=True).stdout.decode("utf-8").split("\0")
+        found = [ROOT / n for n in names if n]
+    except (OSError, subprocess.CalledProcessError):
+        found = [p for p in ROOT.rglob("*") if not {"__pycache__", ".git"} & set(p.parts)]
+    for p in found:
+        if p.is_file() and p != Path(__file__).resolve() and p.suffix != ".pyc":
             yield p
 
 

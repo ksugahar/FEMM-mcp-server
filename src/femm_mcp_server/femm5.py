@@ -3,11 +3,12 @@
 FEMM 5 ships a single-file Python binding ``<install>/pyfemm/femm.py`` (pyfemm-qt)
 that talks TCP to ``femm_headless``. One headless engine serves one client per
 port, and ``FemmSession`` silently attaches to whatever already listens on a
-port, so this module always launches its own engine on a fresh port and
-refuses a session that did not launch its own process.
+port, so this module launches the engine itself on a fresh port and connects
+only once that process is the one listening there.
 """
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -33,9 +34,9 @@ BUILD_NOTES = (
     {"id": "edge_lamination_fill_factor", "fixed_in": "20261112",
      "scope": "magnetics, nonlinear material laminated on edge with fill factor < 1",
      "effect": "before 5.0.20261112 such a block saturated at the full Bsat of the iron"},
-    {"id": "createmesh_returns_none", "broken_in": "20261101",
+    {"id": "createmesh_returns_none", "broken_in": ("20261021", "20261101"),
      "scope": "mi/ei/hi/ci_createmesh",
-     "effect": "5.0.20261101 returned None instead of the node count"},
+     "effect": "5.0.20261021 and 5.0.20261101 returned None instead of the node count"},
     {"id": "corner_pairing_and_sliding_band", "fixed_in": "20261101",
      "scope": "periodic/antiperiodic pairs meeting at corners, sliding bands written by other programs, heat radiation boundaries",
      "effect": "before 5.0.20261101 these could give silently wrong answers"},
@@ -77,7 +78,7 @@ def build_notes(version: Any) -> list[dict]:
     for note in BUILD_NOTES:
         if "fixed_in" in note and date < note["fixed_in"]:
             out.append(note)
-        if note.get("broken_in") == date:
+        if date in note.get("broken_in", ()):
             out.append(note)
         if "broken_through" in note and date <= note["broken_through"]:
             out.append(note)
@@ -133,7 +134,7 @@ def discover(femm_home: str = "") -> dict:
         if not (headless.exists() or gui.exists()):
             continue
         binding = bin_dir.parent / "pyfemm" / "femm.py"
-        raw = _product_version(gui) or _product_version(headless)
+        raw = _product_version(headless) or _product_version(gui)     # runs use the headless engine
         version = f"FEMM {raw}" if raw else None
         return {
             "installed": True,
@@ -175,10 +176,103 @@ def _free_port() -> int:
         return int(s.getsockname()[1])
 
 
-def _port_in_use(port: int) -> bool:
+def _listeners(port: int) -> set[int] | None:
+    """PIDs listening on an IPv4 TCP port (-1: a process that may not be inspected); None if the system cannot tell."""
+    if os.name != "nt":
+        try:
+            rows = [r.split() for r in Path("/proc/net/tcp").read_text().splitlines()[1:]]
+        except OSError:
+            return None
+        listening = "0A"
+        sockets = {f"socket:[{r[9]}]" for r in rows if r[3] == listening and int(r[1].rsplit(":", 1)[1], 16) == port}
+        found = set()
+        for fd in Path("/proc").glob("[0-9]*/fd/*") if sockets else ():
+            try:
+                if os.readlink(fd) in sockets:
+                    found.add(int(fd.parts[2]))
+            except OSError:
+                continue
+        return found or ({-1} if sockets else set())
+    import ctypes
+    from ctypes import wintypes as w
+
+    get = ctypes.WinDLL("iphlpapi").GetExtendedTcpTable
+    get.argtypes = [ctypes.c_void_p, ctypes.POINTER(w.DWORD), w.BOOL, w.ULONG, ctypes.c_int, w.ULONG]
+    get.restype = w.DWORD
+    ipv4, listener_table, too_small = 2, 3, 122
+    size, code = w.DWORD(0), too_small
+    while code == too_small:
+        buf = (w.DWORD * (size.value // 4 + 1))()
+        size = w.DWORD(ctypes.sizeof(buf))
+        code = get(buf, ctypes.byref(size), False, ipv4, listener_table, 0)
+    if code:
+        raise ctypes.WinError(code)
+    rows = (buf[1 + 6 * i:7 + 6 * i] for i in range(buf[0]))     # state, address, port, remote address, remote port, pid
+    return {int(r[5]) for r in rows if socket.ntohs(r[2] & 0xFFFF) == port}
+
+
+START_ATTEMPTS, START_SECONDS = 3, 20.0
+
+
+def _start_engine(exe: str, port: int, seconds: float) -> subprocess.Popen:
+    """Launch an engine on ``port`` and return once that very process listens there; FemmError otherwise."""
+    if _listeners(port):
+        raise FemmError("port_busy", f"port {port} already has a listener")
+    proc = subprocess.Popen([exe, "--port", str(port)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    limit = time.monotonic() + seconds
+    try:
+        while True:
+            if proc.poll() is not None:
+                raise FemmError("engine_start_failed", f"the engine exited with code {proc.returncode} before it listened on port {port}")
+            owners = _listeners(port)
+            if owners is None:
+                # An engine serves one client, so a test connection would use it up. Look without connecting.
+                owners = {proc.pid} if _port_taken(port) else set()
+            if owners - {proc.pid}:
+                raise FemmError("not_owned", f"another process listens on port {port}")
+            if owners:
+                return proc
+            if time.monotonic() > limit:
+                raise FemmError("engine_start_failed", f"the engine did not listen on port {port} within {seconds:g} s")
+            time.sleep(0.05)
+    except BaseException:
+        proc.kill()
+        proc.wait()
+        raise
+
+
+def _port_taken(port: int) -> bool:
+    """True if something holds the port; its owner is not known here."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.settimeout(0.2)
-        return s.connect_ex(("127.0.0.1", port)) == 0
+        try:
+            s.bind(("127.0.0.1", port))
+        except OSError:
+            return True
+    return False
+
+
+@contextmanager
+def model_lock(path: Path):
+    """Hold the files of one model (its path without the extension) for one run at a time.
+
+    The system drops the lock when this process ends, so a crash leaves nothing locked.
+    """
+    key = hashlib.sha256(os.path.normcase(str(path.with_suffix(""))).encode("utf-8")).hexdigest()[:24]
+    lock = Path(tempfile.gettempdir()) / f"femm_mcp_{key}.lock"
+    with open(lock, "a+b") as fh:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise FemmError("model_busy", f"another run is using the files of {path.with_suffix('')}") from None
+        yield
 
 
 def load_binding(path: str):
@@ -203,26 +297,34 @@ class Session:
             raise FemmError("femm_not_installed", "FEMM 5 with femm_headless and pyfemm-qt was not found")
         os.environ["FEMM_DIR"] = info["bin_dir"]
         module = load_binding(info["pyfemm_qt"])
-        port = _free_port()
-        if _port_in_use(port):
-            raise FemmError("port_busy", f"port {port} already has a listener")
-        self._s = module.FemmSession(port=port, headless=True, launch=True)
-        if getattr(self._s, "_proc", None) is None:
-            self._s.close()
-            raise FemmError("not_owned", f"attached to a pre-existing FEMM on port {port}")
+        failed: list[FemmError] = []
+        while True:
+            port = _free_port()
+            try:
+                self._proc = _start_engine(info["headless_exe"], port, START_SECONDS)
+                try:
+                    self._s = module.FemmSession(port=port, launch=False)
+                    break
+                except (RuntimeError, OSError) as exc:
+                    self._proc.kill()
+                    self._proc.wait()
+                    raise FemmError("engine_start_failed", f"the engine on port {port} did not answer: {exc}") from exc
+            except FemmError as exc:            # nothing has been sent to a model yet, so a new engine is safe
+                failed.append(exc)
+                if len(failed) == START_ATTEMPTS:
+                    raise FemmError(exc.error_id, f"FEMM did not start in {START_ATTEMPTS} attempts: "
+                                    + "; ".join(map(str, failed))) from exc
         self.port, self.version, self.binding_version = port, info.get("version"), info.get("pyfemm_qt_version")
 
     def __getattr__(self, name):
         return getattr(self._s, name)
 
     def close(self) -> None:
-        proc = getattr(self._s, "_proc", None)
         self._s.close()
-        if proc is not None:
-            try:
-                proc.wait(timeout=10)
-            except Exception:  # noqa: BLE001
-                proc.kill()
+        try:
+            self._proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self._proc.kill()
 
 
 @contextmanager

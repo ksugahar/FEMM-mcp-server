@@ -215,7 +215,7 @@
    {
     "id": "tcp_protocol",
     "class": "API",
-    "change": "127.0.0.1, default port 48015, one client (second gets error: and is dropped). One UTF-8 line of Python per request; reply tab-separated, None = empty line, complex 're+I*im', errors 'error:<msg>' (<=1023 bytes). Session variables persist. A request line over ~64 KB is silently dropped and never answered. No server timeout. Client disconnect ends the engine (GUI too); quit() exits without reply. setcurrentdirectory changes the process-wide cwd."
+    "change": "127.0.0.1, default port 48015, one client (second gets error: and is dropped). One UTF-8 line of Python per request; reply tab-separated, None = empty line, complex 're+I*im', errors 'error:<msg>' (<=1023 bytes). Session variables persist. A request line over ~64 KB loses its head: only the tail is evaluated (seen on 5.0.20261206), which may give an error, a different command or no answer. No server timeout. Client disconnect ends the engine (GUI too); quit() exits without reply. setcurrentdirectory changes the process-wide cwd."
    },
    {
     "id": "headless_cli",

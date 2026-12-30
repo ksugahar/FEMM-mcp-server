@@ -39,7 +39,7 @@ def _wire_field():
             "outputs": [{"kind": "point", "at": [r, 0]}]}
 
     def judge(res):
-        b = abs(_re(res["outputs"][0]["values"][2]))
+        b = _re(res["outputs"][0]["values"][2])          # signed: a current along +z gives By > 0 at x > 0
         ref = MU0 * I / (2 * math.pi * r * 1e-3)
         return {"B_femm_T": b, "B_ref_T": ref, "rel_err": b / ref - 1}, 0.02
     return case, judge, "Straight wire: B = mu0 I / (2 pi r) at r = 50 mm"
